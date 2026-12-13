@@ -15,6 +15,7 @@
     const contents = await Platform.PlaylistAPI.getContents(uri, { offset: 0, limit: 10000 });
     const map = new Map();
     for (const it of contents.items || []) {
+      if (!it) continue;
       const iso = it.release?.isoString || it.album?.releaseDate?.isoString;
       if (it.uri && iso) map.set(it.uri, iso.slice(0, 4));
     }
@@ -113,48 +114,54 @@
     // Rows recycle while scrolling: a new uri on a reused row needs a fresh lookup
     for (const row of grid.querySelectorAll(".main-trackList-trackListRow[data-dj-mix-uri]")) {
       const now = rowTrackUri(row);
-      if (now && now !== row.dataset.djMixUri) { row.dataset.djMixUri = now; row.querySelector(".dj-mix-year-text").textContent = years.map.get(now) || ""; }
+      if (now && now !== row.dataset.djMixUri) {
+        row.dataset.djMixUri = now;
+        const txt = row.querySelector(".dj-mix-year-text");
+        if (txt) txt.textContent = years.map.get(now) || "";
+      }
+    }
+    // Prune stale rules for detached grids on long sessions
+    if (rules.size > 8) {
+      let pruned = false;
+      for (const gridId of rules.keys()) {
+        if (!document.querySelector(`[data-dj-mix-grid="${gridId}"]`)) {
+          rules.delete(gridId);
+          pruned = true;
+        }
+      }
+      if (pruned) writeRules();
     }
     // A track added to the playlist after loading: reload, at most every 10 s
-    if (misses && Date.now() - years.missesAt > 10000) { years.missesAt = Date.now(); years.uri = null; ensureYears(playlistUri()); }
+    const curUri = playlistUri();
+    if (misses && curUri && Date.now() - years.missesAt > 10000) {
+      years.missesAt = Date.now();
+      years.uri = null;
+      ensureYears(curUri);
+    }
   }
 
   // Click on "Year": reorder the playlist itself by release year (Spotify has no year sort for playlists).
-  // Moves one block per year to the top, so tracks keep their added dates and their order inside a year.
-  const direction = new Map(); // playlist uri -> last direction
-  let sorting = false;
-  async function sortByYear(uri) {
-    if (!uri || sorting) return;
-    const say = (m, err) => Spicetify.showNotification(`DJ Mix: ${m}`, err);
-    try {
-      sorting = true;
-      const meta = await Platform.PlaylistAPI.getMetadata(uri);
-      if (!meta.canRemove) return say("only your own playlists can be sorted by year", true);
+  const direction = new Map();
+  function sortByYear(uri) {
+    if (!uri) return;
+    return DJMixPlaylist.run(uri, async () => {
+      const snapshot = await DJMixPlaylist.read(uri);
       const asc = direction.get(uri) !== "asc";
+      const year = (it) => (it.release?.isoString || it.album?.releaseDate?.isoString || "").slice(0, 4);
+      const target = snapshot.items.slice().sort((a, b) => {
+        const x = year(a), y = year(b);
+        if (!x || !y) return Number(!x) - Number(!y);
+        return asc ? x.localeCompare(y) : y.localeCompare(x);
+      });
+      if (!await DJMixUI.confirm(snapshot.name, "Sort by year", target.length)) return;
+      if (!await DJMixPlaylist.applyConfirmed(uri, snapshot, target)) return;
       direction.set(uri, asc ? "asc" : "desc");
-      const contents = await Platform.PlaylistAPI.getContents(uri, { offset: 0, limit: 10000 });
-      const groups = new Map();
-      for (const it of contents.items || []) {
-        if (!it.uri || !it.uid) continue;
-        const y = (it.release?.isoString || it.album?.releaseDate?.isoString || "").slice(0, 4) || "";
-        if (!groups.has(y)) groups.set(y, []);
-        groups.get(y).push({ uri: it.uri, uid: it.uid });
-      }
-      const years = [...groups.keys()].filter(Boolean).sort();
-      if (!asc) years.reverse();
-      const finalOrder = groups.has("") ? [...years, ""] : years; // tracks without a year go last
-      for (const y of finalOrder.reverse()) await Platform.PlaylistAPI.move(uri, groups.get(y), { before: "start" });
       // Show the playlist in its own order ("Custom order"), not in a view sort like "Recently added"
       const L = Platform.LocalStorageAPI;
       const st = { ...(L?.getItem("sortedState") || {}) };
       if (st[uri]) { delete st[uri]; L.setItem("sortedState", st); }
-      say(`sorted by year, ${asc ? "oldest" : "newest"} first`);
-    } catch (e) {
-      console.error("[DJ Mix] sort by year", e);
-      say(`could not sort by year: ${e.message}`, true);
-    } finally {
-      sorting = false;
-    }
+      Spicetify.showNotification(`DJ Mix: sorted by year, ${asc ? "oldest" : "newest"} first`);
+    });
   }
 
   function clear() {

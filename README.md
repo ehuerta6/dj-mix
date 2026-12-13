@@ -4,14 +4,14 @@
 
 # DJ Mix
 
-**Turn any Spotify playlist into a DJ set in one click.**
+**Turn any Spotify playlist into a DJ set with DJ Mix.**
 
-A [Spicetify](https://spicetify.app) extension that reorders a playlist the way a DJ would: compatible keys on the Camelot wheel, an energy arc with two waves, small tempo steps. It uses the same keys and BPM Spotify shows in its own Mix mode, runs locally in seconds and saves the result as a new playlist, so the original never changes. It also adds a **Year** column with each track's release year to every playlist.
+A [Spicetify](https://spicetify.app) extension that reorders a playlist the way a DJ would: smooth relative tempo (including half-time/double-time), timbre and vibe continuity, directional harmonic mixing on the Camelot wheel, and an adaptive energy arc. It uses Spotify's own Mix-mode keys, BPM, and full audio features, and lets you reorder an editable playlist in place or save the mix as a new playlist. It also adds a **Year** column with each track's release year to every playlist.
 
 <p>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-22c55e?style=flat-square" alt="MIT"></a>
   <a href="https://spicetify.app"><img src="https://img.shields.io/badge/Spicetify-extension-1DB954?style=flat-square&logo=spotify&logoColor=white" alt="Spicetify extension"></a>
-  <a href="tests/"><img src="https://img.shields.io/badge/tests-4_passing-22c55e?style=flat-square&logo=bun&logoColor=white" alt="tests"></a>
+  <a href="tests/"><img src="https://img.shields.io/badge/tests-Bun-22c55e?style=flat-square&logo=bun&logoColor=white" alt="tests"></a>
   <img src="https://img.shields.io/badge/JavaScript-F7DF1E?style=flat-square&logo=javascript&logoColor=black" alt="JavaScript">
 </p>
 
@@ -19,24 +19,28 @@ A [Spicetify](https://spicetify.app) extension that reorders a playlist the way 
 
 ## Why
 
-Sorting by key walks once around the wheel. Sorting by BPM gives you a flat line. A DJ set does both at once and tells a story.
+Sorting by key walks once around the wheel. Sorting by BPM gives you a flat line. A real DJ set balances rhythm, vibe, harmony, and narrative flow in the right priority order: **Tempo → Vibe/Timbre → Key → Energy Arc**.
 
 | Rule | What DJ Mix does |
-|---|---|
-| Harmonic mixing | Every transition stays on the Camelot wheel: same key, ±1, relative major/minor, +2 boost, an occasional diagonal |
-| Energy arc | Calm opening, a first wave, a dip, a higher second wave, a short cool-down |
-| Tempo | Neighbours stay within 2 BPM; tempo is not treated as energy |
-| Variety | Two versions of one track never sit side by side; the same artist is not played twice in a row |
+| :--- | :--- |
+| **Tempo & meter first** | Uses relative pitch `%` with groove-aware `0.5×`/`2×` half-time/double-time matching, tighter deadbands for live drummers, a steep cliff above `6%`, and hard `time_signature` protection (`3/4` vs `4/4`) |
+| **Fluid Outro → Intro blends** | Uses Spotify `CUEPOINTS`, duration, and `Extended Mix` vs `Radio Edit` structure to avoid overlapping two singers (key-agnostic vocal clash), brickwalled wall-of-sound mud, and quantized-vs-live-drummer drift |
+| **Vibe & timbre continuity** | Blends `acousticness`, `danceability`, `valence`, `instrumentalness`, `liveness`, `loudness` (avoids `>2.8 dB` shocks), and release era; quarantines unmixable spoken tracks at the end |
+| **Directional Camelot mixing** | Same key, `±1` (energy-direction aware), relative `A↔B`, asymmetric diagonals, `+2` energy boost, parallel `±3` mood shifts, and `+7` semitone boosts—without sacrificing beatmatch for noisy keys |
+| **Adaptive energy arc** | Composite dancefloor energy (`energy`, `danceability`, `loudness`, tempo) with a soft `±12%` corridor and capped arc penalty so transitions stay fluid across short, medium, long, or chill playlists |
+| **Multi-genre pockets** | Automatically clusters eclectic playlists (e.g., hip-hop + house + DnB + live rock) into coherent tempo/groove chapters connected by bridge tracks |
+| **Variety** | 5-track sliding window across **all** artists (main + features), albums, and track titles—eliminating `A → B → A → B` ping-ponging |
 
 ## How it works
 
 ```mermaid
 flowchart LR
-    A[Playlist menu: DJ Mix] --> B[Key and BPM from Spotify Mix data]
-    A --> E[Energy from Spotify audio features]
-    B --> C[Order: key, energy arc, tempo, repeats]
+    A[Playlist menu: DJ Mix] --> B[Spotify Mix data: Key, BPM, Mixability, Vocals]
+    A --> E[Cached Spotify audio features: Energy, Danceability, Valence, Acousticness, Loudness, Meter]
+    B --> C[Pocket clustering + HAM-2 + Multi-operator SA & 2-opt/Or-opt polish]
     E --> C
-    C --> D[New playlist: DJ Mix - name]
+    C --> D[Create mixed copy]
+    C --> F[Confirm and reorder existing entries]
 ```
 
 ![DJ Mix in the playlist context menu](assets/screenshot-menu.webp)
@@ -50,6 +54,21 @@ Every playlist gets a **Year** column before the duration: the release year Spot
 ![The Year column in a playlist](assets/screenshot-year.webp)
 
 ## Install
+
+### Test a local build on macOS or Linux
+
+Disable any Marketplace copy first so two versions cannot run together. From this checkout, with Spicetify configured and Bun (or Node 22+) installed, run:
+
+```bash
+bun build.ts
+cp dj-mix.js "$(dirname "$(spicetify -c)")/Extensions/dj-mix.js"
+spicetify config extensions dj-mix.js
+spicetify apply
+```
+
+The checked-in bundle can also be installed starting at the copy step.
+
+### Install the published version
 
 **Marketplace:** open Spicetify Marketplace in Spotify, search for **DJ Mix**, click Install.
 
@@ -73,11 +92,26 @@ spicetify apply
 
 ## Use
 
-Right-click a playlist (or press `⋯`), choose **DJ Mix**. A new playlist **DJ Mix — `name`** opens when it is ready; 381 tracks take about 3 seconds.
+Right-click a playlist or open its **⋯** menu, then open **DJ Mix**.
+
+- **Mix existing playlist** previews the opening tracks and asks for confirmation before changing the custom order for everyone. You need permission to edit items, including on collaborative playlists. Choose **Custom order** in Spotify to see the result.
+- **Create mixed copy** opens a new **DJ Mix — `name`** playlist containing the supported Spotify tracks. It leaves the source alone.
+- **Undo last reorder** restores the order before the last successful mix or Year sort. This option appears only on that playlist until you reload Spotify or reorder another playlist. Undo checks the current order and asks for confirmation.
+
+Both modes show a **Before / After** comparison for key compatibility, tempo jumps over 6%, average energy changes and artist repeats. Use **Energy arc** to try Automatic, Journey, Warm-up, Peak time, Cool-down or Chill. Changing the preset reuses the loaded audio data. Confirm the preview to save or press Escape to cancel. A dash means there is insufficient data for that comparison.
+
+Power users can also choose an explicit energy arc preset (`"auto"`, `"journey"`, `"warmup"`, `"peak"`, `"cooldown"`, `"chill"`) from DevTools via `DJMix.run(playlistUri, false, { preset: "peak" })`.
+
+Both mix modes need at least three Spotify tracks. Missing audio features are allowed (with a warning if `>30%` fail to load). In-place mixing keeps other identifiable entries in their original slots in the finished order. If Spotify returns incomplete contents or entries without unique IDs, DJ Mix refuses to reorder.
+
+**For shared playlists**, ask collaborators to pause edits while mixing. DJ Mix checks the order before writing and after each batch. Spotify can still accept a concurrent change between checks. If a move fails or verification stops, inspect Custom order before retrying. A partial mix has no automatic rollback or undo.
 
 ## Develop
 
-`bun test` runs the rules tests, `bun build.ts` bundles `src/` into `dj-mix.js`. Marketplace loads extensions through jsDelivr, which caches `@main` for up to 12 hours: after a push run `bun run purge`. Details of the scoring: [docs/how-it-works.md](docs/how-it-works.md).
+- `bun test` runs the DJ algorithm, adversarial edge-case, and mocked playlist test suites (`tests/core.test.js` and `tests/playlist.test.js`).
+- `bun build.ts` (or `node build.ts`) bundles `src/` (`core.js`, `ui.js`, `playlist.js`, `extension.js`, `year-column.js`) into `dj-mix.js`.
+- Marketplace loads extensions through jsDelivr, which caches `@main` for up to 12 hours: after a push run `bun run purge`.
+- Full mathematical details of the scoring and optimizer: [docs/how-it-works.md](docs/how-it-works.md).
 
 ## Credits
 
