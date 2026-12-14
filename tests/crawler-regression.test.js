@@ -177,8 +177,9 @@ test("Anti-drift bridge-trap firewall (Metro Boomin tight): blocks Bieber, Bad B
   );
 
   expect(res.stats.playlistsScanned).toBe(0);
-  // Eight artists capped at two discoveries each plus one seed.
-  expect(res.tracks.length).toBe(17);
+  // First exhaust the eight artists at two each, then fill remaining slots.
+  expect(res.tracks.length).toBe(22);
+  expect(new Set(res.tracks.slice(1, 17).map(t => t.artistIds[0])).size).toBe(8);
   const leaked = res.tracks.filter((t) =>
     ["spotify:artist:a_jb", "spotify:artist:a_bb", "spotify:artist:a_kol"].includes(t.artistIds?.[0]) ||
     /mistletoe|peaches|where she goes|sex on fire/i.test(t.title)

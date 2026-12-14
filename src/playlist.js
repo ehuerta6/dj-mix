@@ -25,7 +25,7 @@ const DJMixPlaylist = (() => {
 
   // One response for both capabilities and custom order. Reject truncated or
   // ambiguous reads instead of combining pages from different revisions.
-  async function read(uri, audio = false) {
+  async function read(uri, audio = false, { allowReadOnly = false } = {}) {
     const api = Spicetify.Platform.PlaylistAPI;
     let res;
     try {
@@ -39,7 +39,7 @@ const DJMixPlaylist = (() => {
       });
     }
     const { metadata, contents } = res;
-    if (metadata.canEditItems !== true) throw Error("playlist edit permission required");
+    if (!allowReadOnly && metadata.canEditItems !== true) throw Error("playlist edit permission required");
     const items = contents.items;
     if (!metadata.uri || id(metadata.uri) !== id(uri) || metadata.isLoaded !== true ||
         !Array.isArray(items) || items.length !== contents.totalLength ||
@@ -52,6 +52,7 @@ const DJMixPlaylist = (() => {
     const isMix = metadata.formatListData?.attributes?.mix === "true";
     return {
       name: metadata.name,
+      canEdit: metadata.canEditItems === true,
       isMix,
       customMix: metadata.isOwnedBySelf === true && isMix &&
         metadata.formatListData.attributes["mix-type"] !== "only-auto",
@@ -250,6 +251,11 @@ const DJMixPlaylist = (() => {
     return true;
   }
 
+  function forgetOrder(uri) {
+    interrupted.delete(id(uri));
+    if (undo && id(undo.uri) === id(uri)) undo = undefined;
+  }
+
   const canResume = uri => interrupted.has(id(uri));
   async function recover(uri, rollback = false) {
     const key = id(uri), saved = interrupted.get(key);
@@ -281,5 +287,5 @@ const DJMixPlaylist = (() => {
       Spicetify.showNotification("DJ Mix: previous order restored");
   }
 
-  return { audioOptions, exclusive, run, read, applyConfirmed, recover, canResume, canUndo, restore };
+  return { audioOptions, exclusive, run, read, forgetOrder, applyConfirmed, recover, canResume, canUndo, restore };
 })();

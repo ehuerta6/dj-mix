@@ -1,6 +1,6 @@
 // Spicetify transport adapter for DJMixCrawler v2 (Zero User Playlists).
 // Uses ONLY musical/editorial Spotify signals:
-// - Spicetify.GraphQL Pathfinder (queryArtistOverview, queryArtistDiscographyAlbums/Singles, getAlbum, queryTrackCreditsGroupedModal)
+// - Spicetify.GraphQL Pathfinder (queryArtistOverview, getAlbum, queryTrackCreditsGroupedModal)
 // - Spicetify.CosmosAsync + Bearer-token Web API fallback (tracks, artists, albums)
 // - Platform.PlaylistAPI ONLY when the user explicitly supplies their own playlist as a seed.
 const DJMixCrawlerAdapter = (() => {
@@ -29,6 +29,7 @@ const DJMixCrawlerAdapter = (() => {
     const Platform = Spicetify.Platform;
     const spQueue = Crawler.createQueue({ concurrency: 4, minIntervalMs: 260 });
     const mem = new Map();
+    const pending = new Map();
     const diag = { calls: 0, ok: 0, failures: 0, creditsRequested: 0, creditsFound: 0, errors: [] };
 
     const durations = [];
@@ -56,9 +57,20 @@ const DJMixCrawlerAdapter = (() => {
     const cached = async (key, fn) => {
       if (mem.has(key)) return mem.get(key);
       const failures = diag.failures;
-      const val = await fn();
-      if (diag.failures === failures && val && (!Array.isArray(val) || val.length)) mem.set(key, val);
-      return val;
+      if (pending.has(key)) return pending.get(key);
+      const task = fn();
+      pending.set(key, task);
+      try {
+        const val = await task;
+        if (diag.failures === failures && val && (!Array.isArray(val) || val.length)) {
+          // Artist overviews can include a large discography on long playlist scans.
+          if (mem.size >= 192) mem.delete(mem.keys().next().value);
+          mem.set(key, val);
+        }
+        return val;
+      } finally {
+        pending.delete(key);
+      }
     };
 
     function readLocalCache(key) {
@@ -104,7 +116,8 @@ const DJMixCrawlerAdapter = (() => {
             checkQuota();
             const tok = await getToken(false);
             if (tok) {
-              const r = await request(() => fetch(url, { headers: { Authorization: `Bearer ${tok}` } }));
+              const r = await request(() => fetch(url, { headers: { Authorization: `Bearer ${tok}` },
+                signal: globalThis.AbortSignal?.timeout?.(12000) }));
               if (r.ok) {
                 const json = await r.json();
                 diag.ok++;
@@ -166,6 +179,8 @@ const DJMixCrawlerAdapter = (() => {
       return null;
     }
 
+    const itemsOf = value => Array.isArray(value) ? value : Array.isArray(value?.items) ? value.items : [];
+
     function parseYearFromRelease(obj) {
       if (!obj) return null;
       if (typeof obj.year === "number" && obj.year > 1900 && obj.year < 2100) return obj.year;
@@ -209,12 +224,12 @@ const DJMixCrawlerAdapter = (() => {
       const durMs = t.duration?.totalMilliseconds ?? t.duration?.milliseconds ?? t.duration_ms ?? null;
       const albObj = t.albumOfTrack || t.album || albumCtx || {};
       const yr = parseYearFromRelease(albObj) ?? parseYearFromRelease(t.release) ?? albumCtx?.year ?? null;
-      const albTypeRaw = albObj.type || albObj.album_type || albumCtx?.type || "";
+      const albTypeRaw = albObj.album_type || albObj.type || albumCtx?.type || "";
       const albumType = albTypeRaw ? String(albTypeRaw).toLowerCase() : null;
       const albumName = albObj.name || albumCtx?.name || "";
       const albumUri = albObj.uri || albumCtx?.uri || "";
       const label = albObj.label || albumCtx?.label || null;
-      const albumArtistIds = (albObj.artists?.items || albObj.artists || albumCtx?.artistIds || [])
+      const albumArtistIds = itemsOf(albObj.artists ?? albumCtx?.artistIds)
         .map((a) => (typeof a === "string" ? a : normArtistUri(a)))
         .filter(Boolean);
 
@@ -257,11 +272,11 @@ const DJMixCrawlerAdapter = (() => {
         const list = item?.releases?.items || (item?.uri ? [item] : []);
         for (const r of list) {
           if (!r?.uri || !/^spotify:album:[a-zA-Z0-9_]+$/.test(r.uri)) continue;
-          const rType = String(r.type || fallbackType || "").toLowerCase();
-          if (rType === "compilation") continue;
-          const rArtists = (r.artists?.items || r.artists || []).map(normArtistUri).filter(Boolean);
+          const rType = String(r.album_type || r.type || fallbackType || "").toLowerCase();
+          if (rType === "compilation" || r.album_group === "compilation" || !Crawler.available(r)) continue;
+          const rArtists = itemsOf(r.artists).map(normArtistUri).filter(Boolean);
           if (rArtists.includes(VARIOUS_ARTISTS_ID)) continue;
-          const rNames = (r.artists?.items || r.artists || []).map((a) => a.profile?.name || a.name || "");
+          const rNames = itemsOf(r.artists).map((a) => a?.profile?.name || a?.name || "");
           if (rNames.some((n) => /^various artists$/i.test(n))) continue;
           out.push({
             uri: r.uri,
@@ -276,6 +291,24 @@ const DJMixCrawlerAdapter = (() => {
       }
       return out;
     }
+
+    function artistGenres(artist) {
+      const raw = artist?.profile?.genres ?? artist?.genres;
+      const tags = new Map();
+      for (const entry of itemsOf(raw)) {
+        const name = typeof entry === "string" ? entry : entry?.name;
+        if (typeof name === "string" && name.trim()) tags.set(name.trim().toLowerCase(), name.trim());
+      }
+      return [...tags.values()];
+    }
+
+    const overview = uri => cached(`overview:${uri}`, async () => {
+      if (!findGqlDef("queryArtistOverview")) return null;
+      const data = await gqlCall(["queryArtistOverview"], { uri, locale: "", includePrerelease: false, preReleaseV2: false, includeMusicVideoPreviews: false });
+      return data?.artistUnion || (await gqlCall(["queryArtistOverview"], { uri, locale: "" }))?.artistUnion;
+    });
+
+    const webArtist = id => cached(`webArtist:${id}`, () => cosmosGet(`https://api.spotify.com/v1/artists/${id}`));
 
     const adapter = {
       getDiagnostics: () => ({
@@ -306,18 +339,25 @@ const DJMixCrawlerAdapter = (() => {
         return gqlTr || null;
       }),
 
+      // A missing genre is unknown. Avoid loading discography and top-track fallbacks for filters.
+      getArtistGenres: (uri) => cached(`genres:${uri}`, async () => {
+        if (!/^spotify:artist:[a-zA-Z0-9]+$/.test(uri)) return null;
+        const known = mem.get(`art:${uri}`)?.genres;
+        if (known?.length) return known;
+        const genres = artistGenres(await overview(uri));
+        if (genres.length) return genres;
+        const fallback = artistGenres(await webArtist(Crawler.artistIdFromUri(uri)));
+        return fallback.length ? fallback : null;
+      }),
+
       getArtistGraph: (artistUri) => cached(`art:${artistUri}`, async () => {
         const id = Crawler.artistIdFromUri(artistUri);
-        let data = await gqlCall(["queryArtistOverview"], { uri: artistUri, locale: "", includePrerelease: false, preReleaseV2: false, includeMusicVideoPreviews: false });
-        if (!data?.artistUnion) {
-          data = await gqlCall(["queryArtistOverview"], { uri: artistUri, locale: "" });
-        }
-        const u = data?.artistUnion;
+        const u = await overview(artistUri);
         let name = u?.profile?.name || "";
-        let genres = (u?.profile?.genres?.items || []).map(g => g.name || g).filter(g => typeof g === "string");
+        let genres = mem.get(`genres:${artistUri}`) || artistGenres(u);
         let followers = u?.stats?.followers ?? null;
         let topTracks = (u?.discography?.topTracks?.items || [])
-          .map((it) => normTrack(it.track || it))
+          .map((it) => normTrack(it))
           .filter(Boolean);
         let relatedArtists = (u?.relatedContent?.relatedArtists?.items || [])
           .map((raw) => {
@@ -337,10 +377,10 @@ const DJMixCrawlerAdapter = (() => {
 
         // Supplement with Web API /v1/artists/{id} for genres/followers/fallback metadata
         if (id && (!name || !topTracks.length)) {
-          const webArt = await cosmosGet(`https://api.spotify.com/v1/artists/${id}`);
+          const webArt = await webArtist(id);
           if (webArt) {
             if (!name && webArt.name) name = webArt.name;
-            if (Array.isArray(webArt.genres) && webArt.genres.length) genres = webArt.genres;
+            if (!genres.length) genres = artistGenres(webArt);
             if (followers == null && typeof webArt.followers?.total === "number") followers = webArt.followers.total;
           }
           if (!topTracks.length) {
@@ -348,10 +388,10 @@ const DJMixCrawlerAdapter = (() => {
               || await cosmosGet(`https://api.spotify.com/v1/artists/${id}/top-tracks`);
             topTracks = (webTop?.tracks || []).map((t) => normTrack(t)).filter(Boolean);
           }
-          if (!albums.length) {
-            const webAlb = await cosmosGet(`https://api.spotify.com/v1/artists/${id}/albums?include_groups=album,single&limit=10`);
-            for (const a of extractReleases(webAlb?.items || [], null)) albums.push(a);
-          }
+        }
+        if (id && !albums.length) {
+          const webAlb = await cosmosGet(`https://api.spotify.com/v1/artists/${id}/albums?include_groups=album,single&limit=10`);
+          albums.push(...extractReleases(webAlb?.items));
         }
 
         if (!name && !topTracks.length && !relatedArtists.length && !albums.length) return null;
@@ -368,46 +408,44 @@ const DJMixCrawlerAdapter = (() => {
       }),
 
       getAlbumTracks: (albumUri) => cached(`alb:${albumUri}`, async () => {
+        const id = /^spotify:album:([a-zA-Z0-9_]+)$/.exec(albumUri)?.[1];
+        const empty = { uri: albumUri, type: "album", tracks: [] };
+        if (!id) return empty;
+        const url = `https://api.spotify.com/v1/albums/${id}`;
         const data = await gqlCall(["getAlbum", "queryAlbumTracks"], { uri: albumUri, locale: "", offset: 0, limit: 50 }, { persistCache: true });
-        const u = data?.albumUnion;
-        if (u) {
-          const albType = String(u.type || "album").toLowerCase();
-          if (albType === "compilation") return { uri: albumUri, type: "compilation", tracks: [] };
-          const albArtists = (u.artists?.items || []).map(normArtistUri).filter(Boolean);
-          if (albArtists.includes(VARIOUS_ARTISTS_ID)) return { uri: albumUri, type: "compilation", tracks: [] };
-          const ctx = {
-            uri: albumUri,
-            name: u.name || "",
-            type: albType,
-            label: u.label || null,
-            year: parseYearFromRelease(u),
-            artistIds: albArtists,
-          };
-          const items = u.tracksV2?.items || u.tracks?.items || [];
-          const tracks = items.map((it) => normTrack(it.track || it, ctx)).filter(Boolean);
-          return { ...ctx, tracks };
+        let album = data?.albumUnion;
+        if (album && !Crawler.available(album)) return empty;
+        if (String(album?.type).toLowerCase() === "compilation") return { ...empty, type: "compilation" };
+        let page = album?.tracksV2 || album?.tracks;
+        // Some clients expose album metadata without its track connection.
+        if (!page?.items?.length) {
+          album = await cosmosGet(url);
+          page = album?.tracks;
         }
-        const id = String(albumUri || "").split(":")[2];
-        if (id) {
-          const web = await cosmosGet(`https://api.spotify.com/v1/albums/${id}`);
-          if (web) {
-            const albType = String(web.album_type || "album").toLowerCase();
-            if (albType === "compilation") return { uri: albumUri, type: "compilation", tracks: [] };
-            const albArtists = (web.artists || []).map(normArtistUri).filter(Boolean);
-            if (albArtists.includes(VARIOUS_ARTISTS_ID)) return { uri: albumUri, type: "compilation", tracks: [] };
-            const ctx = {
-              uri: albumUri,
-              name: web.name || "",
-              type: albType,
-              label: web.label || null,
-              year: parseYearFromRelease(web),
-              artistIds: albArtists,
-            };
-            const tracks = (web.tracks?.items || []).map((t) => normTrack(t, ctx)).filter(Boolean);
-            return { ...ctx, tracks };
+        if (!album || !Crawler.available(album)) return empty;
+        const artists = itemsOf(album.artists);
+        const artistIds = artists.map(normArtistUri).filter(Boolean);
+        const type = String(album.album_type || album.type || "album").toLowerCase();
+        if (type === "compilation" || artistIds.includes(VARIOUS_ARTISTS_ID))
+          return { ...empty, type: "compilation" };
+        const ctx = { uri: albumUri, name: album.name || "", type, label: album.label || null,
+          year: parseYearFromRelease(album), artistIds };
+        const tracks = new Map();
+        // Count raw rows for offsets, including unavailable and repeated tracks.
+        // Bound very long releases and never follow URLs from catalog payloads.
+        let offset = 0;
+        const total = page?.totalCount ?? page?.total ?? album.total_tracks;
+        for (let i = 0; i < 3; i++) {
+          if (i) page = await cosmosGet(`${url}/tracks?offset=${offset}&limit=50`);
+          if (!Array.isArray(page?.items) || !page.items.length || (page.offset ?? offset) !== offset) break;
+          for (const item of page.items) {
+            const track = normTrack(item, ctx);
+            if (track && !tracks.has(track.uri)) tracks.set(track.uri, track);
           }
+          offset += page.items.length;
+          if (Number.isInteger(total) ? offset >= total : !page.next) break;
         }
-        return { uri: albumUri, type: "album", tracks: [] };
+        return { ...ctx, tracks: [...tracks.values()] };
       }),
 
       getTrackCredits: (trackUriOrId) => cached(`cr:${trackUriOrId}`, async () => {

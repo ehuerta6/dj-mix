@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Add a filter preview for estimated vibes, artist genres, tempo, energy and release year. Copy matches or remove verified exclusions by entry ID.
+- Search beyond crowded artist and album results before easing repeat limits. Check additional album pages and show when extra rounds or repeats were needed.
+
 - Check vocal clashes through the final pair and add optional native Mix timing, preset, preview and verified save controls.
 
 - Scale proposed overlaps to both cue windows. Flag uncertain handoffs in the review panel, skip episode gaps and retain vocal risk for unapplied cuts.

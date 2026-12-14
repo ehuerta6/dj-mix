@@ -1,10 +1,12 @@
-// Usage: node catalog.cjs path/to/spotify_songs.csv [development|validation|reserve] [delayed]
+// Usage: node catalog.cjs path/to/spotify_songs.csv [development|validation|reserve] [delayed] [targetSize]
 // Source and limitations in follow-up.md. Only the evaluator sees playlist membership.
 const {execFileSync} = require("node:child_process");
 const {createHash} = require("node:crypto");
 const assert = require("node:assert/strict");
 const G = require("../../src/crawler.js");
 const C = require("../../src/core.js");
+const targetSize = Number(process.argv[5] || 20);
+assert(Number.isInteger(targetSize) && targetSize >= 10 && targetSize <= 200);
 const split = process.argv[3] || "development";
 const delayed = process.argv[4] === "delayed";
 assert(["development","validation","reserve"].includes(split));
@@ -120,8 +122,13 @@ async function run(id) {
         return [id,Object.fromEntries([...fields,"cam","keySource","bpm"].map(k=>[k,t[k]]))];
       })),
     };
-    const res = await G.crawl([{type:"playlist",tracks:seeds.map(visible)}],adapter,{mode,includeSeeds:false,rounds:3,targetSize:20});
+    const res = await G.crawl([{type:"playlist",tracks:seeds.map(visible)}],adapter,{mode,includeSeeds:false,rounds:3,targetSize});
     score(mode,res.tracks);
+    if (targetSize !== 20) {
+      assert.equal(new Set(res.tracks.map(t=>t.uri)).size,res.tracks.length);
+      assert(!res.tracks.some(t=>excluded.has(t.uri)));
+      record(mode+"-target",{fraction:res.tracks.length/targetSize,full:Number(res.tracks.length===targetSize)});
+    }
     const pool = [...seen.values()];
     score(mode+"-popular",pool.sort(byPop));
     const dist = new Map(pool.map(t=>[t.uri,Math.min(...refs.map(v=>distance(vec(t),v)))]));
@@ -139,5 +146,5 @@ async function run(id) {
     for(const id of sample) await run(id);
   }
   for (const [label,row] of Object.entries(reports)) if (!label.endsWith("-novel")) for(const k of Object.keys(row)) if(k!=="n") row[k]=+(row[k]/row.n).toFixed(4);
-  console.log(JSON.stringify({split,delayed,tracks:byId.size,genres:[...groups.keys()],reports},null,2));
+  console.log(JSON.stringify({split,delayed,targetSize,tracks:byId.size,genres:[...groups.keys()],reports},null,2));
 })().catch(e=>{console.error(e);process.exitCode=1;});

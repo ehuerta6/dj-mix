@@ -28,7 +28,9 @@ Saving is sequential. Each edit checks the pair by occurrence, existing custom s
 
 ## Discovery
 
-The crawler explores tracks, artists, releases, labels, collaborators and credits. It ranks candidates by graph proximity, audio and diversity. In each priority group it tries one release per artist before a second. Attempts, including empty releases, count against round budgets of 10, 8 and then 5.
+The crawler explores tracks, artists, releases, labels, collaborators and credits. It ranks candidates by graph proximity, audio and diversity. The release queue favors first releases from new neighbors before older pending albums. Base scan budgets are 10, 8 and then 5, counting empty responses. When neighbors take slots, up to three more releases can come from seed artists. Two optional extra rounds can each scan up to eight additional releases and check up to 18 related artists for large requests.
+
+The crawler measures a shortlist before following credits and discounts incomplete audio profiles. If the first selection falls short after diversity limits, it checks another window favoring underrepresented artists. Only after exhausting the search budget does it gradually allow more repeats from eligible artists and albums. [Offline results](audit-2026-12-13/crawler-update.md) show the tradeoff between precision and artist variety.
 
 Tight requires at least three shared audio fields with a single seed and a nearest-reference score of at least 0.80. Balanced and Deep Cuts reject known mismatches against both the cluster and individual references. With inadequate audio they can rely on graph evidence. The displayed audio coverage counts selected tracks with three or more audio fields, excluding year.
 

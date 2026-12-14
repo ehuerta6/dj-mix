@@ -94,7 +94,7 @@ test("multi-round crawl builds clean, anti-drift playlist from pure musical grap
   };
 
   const res = await Crawler.crawl([{ type: "track", uri: seedTrack.uri }], adapter, {
-    rounds: 2, targetSize: 15, mode: "tight", includeSeeds: true,
+    rounds: 2, targetSize: 15, mode: "tight", includeSeeds: true, strictDiversity: true,
   });
 
   // Three eligible artists, two discoveries per artist plus the explicit seed.
@@ -132,7 +132,8 @@ test("Tight never fills missing slots with outliers, unknown audio or unavailabl
     songs.push({...ref("x"), is_playable:false}, {...ref("y"), playability:{playable:false}},
       {...ref("z"), energy:null, danceability:null, acousticness:null, valence:null, speechiness:null, instrumentalness:null});
     const result = await discover(songs);
-    expect(result.tracks.length).toBe(Math.min(k,3));
+    expect(result.tracks.length).toBe(k);
+    expect(result.stats.diversityRelaxed).toBe(k > 3);
     expect(result.tracks.every(t => songs.slice(0,k).some(s => s.uri === t.uri))).toBe(true);
   }
   await expect(discover([], [{type:"track",track:{uri:"spotify:track:x", bpm:90, year:2001}}])).rejects.toThrow("audio attributes");
@@ -205,7 +206,7 @@ test("first expansion samples both ends of long playlists", async () => {
   const seen = new Set();
   await Crawler.crawl([{type:"playlist",tracks}],{
     getArtistGraph:async uri=>{seen.add(uri);return {albums:[],topTracks:[]};}
-  },{rounds:1,includeSeeds:false});
+  },{rounds:1,includeSeeds:false,adaptive:false});
   expect(seen.has("spotify:artist:0")).toBe(true);
   expect(seen.has("spotify:artist:99")).toBe(true);
   expect(seen.size).toBeLessThanOrEqual(12);
@@ -259,7 +260,7 @@ test("release scans cover distinct artists and count empty responses against the
     await Crawler.crawl([{type:"playlist",tracks}],{
       getArtistGraph:async uri=>({albums:Array.from({length:6},(_,i)=>({uri:uri+"-"+i}))}),
       getAlbumTracks:async uri=>{scans.push(uri.split("-")[0]);return {tracks:[]};},
-    },{rounds:1,mode});
+    },{rounds:1,mode,adaptive:false});
     expect(scans.length).toBe(10);
     expect(new Set(scans).size).toBe(10);
   }
@@ -279,7 +280,7 @@ test("Tight retains an exact minority match even when ten references share the o
     const tracks=[...Array.from({length:n},(_,i)=>style(i,.95)),style("minority",.05)];
     const result=await discover([style("first",.95),style("second",.95),style("other",.05)],
       [{type:"playlist",tracks}],{mode:"tight",targetSize:10});
-    expect(result.tracks.map(t=>t.energy).sort()).toEqual([.05,.95]);
+    expect(result.tracks.slice(0,2).map(t=>t.energy).sort()).toEqual([.05,.95]);
     expect(result.stats.avgVibeGate).toBe(1);
   }
 });

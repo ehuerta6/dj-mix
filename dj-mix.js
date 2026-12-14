@@ -3631,7 +3631,11 @@ const DJMixCrawler = (() => {
         this.nodes.set(id, node);
         this.adj.set(id, new Map());
       } else {
-        if (data) node.data = { ...node.data, ...data };
+        if (data) {
+          // Album responses may omit measurements already fetched for a top track.
+          const present = Object.entries(data).filter(([, value]) => value != null && value !== "");
+          node.data = { ...node.data, ...Object.fromEntries(present) };
+        }
         if (round < node.round) node.round = round;
       }
       return node;
@@ -3819,6 +3823,8 @@ const DJMixCrawler = (() => {
     return 1 / (Math.pow(50 + pop, betaAdapt) * Math.pow(Math.log(2 + Math.max(0, crawlInDeg)), 0.22));
   }
 
+  const artistKey = tr => tr.artistIds?.[0] || primaryArtistKey(tr) || tr.uri;
+
   function selectMMR(rankedCandidates, targetSize, opts = {}) {
     if (targetSize <= 0) return [];
     const K = Math.max(1, targetSize);
@@ -3839,18 +3845,17 @@ const DJMixCrawler = (() => {
     const usedKeys = new Set();
     const maxSimilarity = new Float64Array(pool.length);
 
-    const artistKey = (tr) => (tr.artistIds && tr.artistIds[0]) || primaryArtistKey(tr) || tr.uri;
-    const canTake = (tr, relaxed = false) => {
-      if (relaxed) return true;
+    let extraSlots = 0;
+    const canTake = tr => {
       const ak = artistKey(tr);
       const baseCap = seedArtistIds.has(ak) ? seedArtistCap : maxPerArtist;
-      if ((artistCounts.get(ak) || 0) >= baseCap) return false;
+      if ((artistCounts.get(ak) || 0) >= baseCap + extraSlots) return false;
       const albCap = Math.max(2, Math.ceil(baseCap * 0.75));
-      if (tr.album && (albumCounts.get(tr.album) || 0) >= albCap) return false;
+      if (tr.album && (albumCounts.get(tr.album) || 0) >= albCap + extraSlots) return false;
       return true;
     };
 
-    const pickOne = (respectQuotas, relaxedCap = false) => {
+    const pickOne = respectQuotas => {
       let bestIdx = -1;
       let bestScore = -Infinity;
       const lastSelected = selected.length ? selected[selected.length - 1].track : null;
@@ -3860,7 +3865,7 @@ const DJMixCrawler = (() => {
         const c = pool[i];
         const key = trackDedupKey(c.track);
         if (usedKeys.has(key)) continue;
-        if (!canTake(c.track, relaxedCap)) continue;
+        if (!canTake(c.track)) continue;
 
         const rBucket = clamp((c.round || 1) - 1, 0, 3);
         if (respectQuotas && roundCounts[rBucket] >= quotas[rBucket]) continue;
@@ -3894,12 +3899,12 @@ const DJMixCrawler = (() => {
       return true;
     };
 
-    while (selected.length < K) {
-      if (!pickOne(true, false)) {
-        if (!pickOne(false, false)) {
-          if (opts.mode === "tight" || !pickOne(false, true)) break;
-        }
-      }
+    while (selected.length < Math.min(K, pool.length)) {
+      if (pickOne(true) || pickOne(false)) continue;
+      // Raise both caps by one across the whole pool before repeating an
+      // artist again. No excluded recording can re-enter through this step.
+      if (opts.strictDiversity || extraSlots >= K) break;
+      extraSlots++;
     }
     return selected;
   }
@@ -3908,7 +3913,10 @@ const DJMixCrawler = (() => {
     if (!Array.isArray(seeds) || !seeds.length) throw new Error("At least 1 seed is required");
     const mode = MODES[opts.mode] ? opts.mode : "balanced";
     const modeCfg = MODES[mode];
-    const rounds = clamp(Number(opts.rounds) || 3, 1, 4);
+    const requestedRounds = clamp(Math.trunc(Number(opts.rounds)) || 3, 1, 6);
+    const adaptive = opts.adaptive !== false;
+    const limit = requestedRounds + (adaptive ? 2 : 0);
+    let rounds = requestedRounds;
     const targetSize = clamp(Number(opts.targetSize) || 50, 10, 200);
     const includeSeeds = opts.includeSeeds !== false;
     const onProgress = opts.onProgress || (() => {});
@@ -4121,8 +4129,8 @@ const DJMixCrawler = (() => {
       const sharesSeedLabel = [...(artistLabelHits.get(artistUri) || [])].some((l) => seedIndieLabels.has(l));
       if (sharesSeedProd || sharesSeedLabel) return true;
 
-      // Round 2: allow direct seedNeighborhood (Round-1 related artists / multi-track collabs) to expand so reciprocity & albums can be discovered
-      if (round === 2 && seedNeighborhood.has(artistUri)) return true;
+      // Allow deferred members of the direct seedNeighborhood (Round-1 related artists / multi-track collabs) to expand so reciprocity & albums can be discovered
+      if (seedNeighborhood.has(artistUri)) return true;
 
       // Check mutual related artist or multi-track/mutual collaboration with any seed artist
       for (const sa of seedArtistIds) {
@@ -4232,8 +4240,27 @@ const DJMixCrawler = (() => {
       return { piGlobal, scores };
     }
 
-    // --- Multi-Round Pure-Music Graph Expansion ---
-    for (let r = 1; r <= rounds; r++) {
+    // Keep unvisited releases across rounds. An artist is fetched once, even
+    // when its first release is empty or all top tracks are already seeds.
+    const pendingAlbums = [];
+    const featureRequests = new Set();
+    async function hydrate(candidates) {
+      if (!adapter.enrichAudioFeatures) return;
+      const pending = new Map();
+      for (const c of candidates) {
+        if (audioDimensions(c.track) >= 3) continue;
+        const id = trackIdFromUri(c.track.uri);
+        if (!id || featureRequests.has(id)) continue;
+        pending.set(id, c.track);
+        featureRequests.add(id);
+      }
+      if (!pending.size) return;
+      const features = await adapter.enrichAudioFeatures([...pending.keys()]);
+      for (const [id, track] of pending) enrich(track, features?.[id]);
+    }
+
+    let selection;
+    for (let r = 1; r <= limit; r++) {
       const kappa = kappas[Math.min(r - 1, kappas.length - 1)];
       const beam = beamWidths[Math.min(r - 1, beamWidths.length - 1)];
 
@@ -4251,6 +4278,14 @@ const DJMixCrawler = (() => {
         frontierArtists = select([...aSet], Math.max(8, Math.ceil(beam * 0.6)));
       } else {
         const { scores } = scoreGraph();
+        // Production catalog responses usually have no audio yet. Measure a
+        // small graph shortlist before choosing which credits to follow.
+        if ((adapter.getTrackCredits && r <= 2) || adapter.getExternalSimilar) {
+          const shortlist = [...scores.values()]
+            .filter(c => !expandedTracks.has(c.id) && !fromSource(c.track))
+            .sort((a, b) => b.debiased - a.debiased).slice(0, beam * 2);
+          await hydrate(shortlist);
+        }
         const ranked = [...scores.values()]
           .filter((c) => !expandedTracks.has(c.id))
           .map((c) => ({
@@ -4290,9 +4325,18 @@ const DJMixCrawler = (() => {
             return b[1] - a[1];
           });
 
-        frontierArtists = sortedArtists.slice(0, Math.min(modeCfg.maxRelatedExpand, Math.ceil(beam * 0.6))).map(([aId]) => aId);
+        // Spend more of the related-artist budget only on large, short results.
+        const baseWidth = Math.min(modeCfg.maxRelatedExpand, Math.ceil(beam * 0.6));
+        const width = r > requestedRounds ? Math.max(baseWidth, Math.min(18, Math.ceil(targetSize / 8))) : baseWidth;
+        frontierArtists = sortedArtists.slice(0, width).map(([aId]) => aId);
       }
 
+      if (r > requestedRounds) {
+        const canScan = adapter.getAlbumTracks && pendingAlbums.some(item => !expandedAlbums.has(item.alb.uri));
+        if (!(adapter.getArtistGraph && frontierArtists.length) && !canScan &&
+            !(frontierTracks.length && (adapter.getExternalSimilar || (adapter.getTrackCredits && r <= 2)))) break;
+        rounds = r;
+      }
       onProgress({
         round: r,
         totalRounds: rounds,
@@ -4301,7 +4345,7 @@ const DJMixCrawler = (() => {
         artistsExpanded: expandedArtists.size,
       });
 
-      const albumsToScan = [];
+      const albumsToScan = pendingAlbums;
 
       if (adapter.getArtistGraph) {
         for (const aUri of frontierArtists) {
@@ -4362,8 +4406,8 @@ const DJMixCrawler = (() => {
 
           const maxAlb = seedArtistIds.has(aUri) ? modeCfg.maxAlbumsPerArtist + 1 : modeCfg.maxAlbumsPerArtist;
           const uniqueAlbums = [...new Map(ownAlbums.map(album => [album.uri, album])).values()];
-          for (const [rank, alb] of uniqueAlbums.slice(0, maxAlb).entries()) {
-            albumsToScan.push({ alb, rank, priority: seedArtistIds.has(aUri) ? 2 : 1 });
+          for (const [rank, alb] of uniqueAlbums.slice(0, maxAlb + (adaptive ? 4 : 0)).entries()) {
+            albumsToScan.push({ alb, rank, priority: rank >= maxAlb ? 0 : seedArtistIds.has(aUri) ? 2 : 1 });
           }
 
           // AppearsOn (ONLY non-compilation, non-Various-Artists albums, strictly for seed artists in Round 1)
@@ -4382,12 +4426,23 @@ const DJMixCrawler = (() => {
 
       // Scan selected studio albums for deep cuts, album siblings, labels, and true collaborators
       if (adapter.getAlbumTracks && albumsToScan.length) {
-        // Within a priority tier, try one release per artist before second picks.
-        albumsToScan.sort((a, b) => b.priority - a.priority || a.rank - b.rank);
-        const maxAlbumsThisRound = r === 1 ? 10 : r === 2 ? 8 : 5;
+        // First releases of new artists should beat the second releases
+        // carried over from a crowded round. Keep bonus scans for last.
+        albumsToScan.sort((a, b) => Number(a.priority === 0) - Number(b.priority === 0)
+          || a.rank - b.rank || b.priority - a.priority);
+        const budget = r === 1 ? 10 : r === 2 ? 8 : 5;
+        // Keep room for deep cuts from the original artists alongside new neighbors.
+        const bonus = r > requestedRounds ? Math.min(8, Math.floor(targetSize / 15)) : 0;
+        let maxAlbumsThisRound = budget + bonus;
+        if (adaptive && r > 1 && albumsToScan.slice(0, maxAlbumsThisRound).some(x => x.priority === 1)) {
+          const backlog = albumsToScan.slice(maxAlbumsThisRound).filter(x => x.priority === 2 && x.rank > 0).slice(0, 3);
+          for (const entry of backlog) albumsToScan.splice(albumsToScan.indexOf(entry), 1);
+          albumsToScan.splice(maxAlbumsThisRound, 0, ...backlog);
+          maxAlbumsThisRound += backlog.length;
+        }
         let scannedAlb = 0;
-        for (const item of albumsToScan) {
-          if (scannedAlb >= maxAlbumsThisRound) break;
+        while (albumsToScan.length && scannedAlb < maxAlbumsThisRound) {
+          const item = albumsToScan.shift();
           const albUri = item.alb.uri;
           if (expandedAlbums.has(albUri)) continue;
           expandedAlbums.add(albUri);
@@ -4464,92 +4519,120 @@ const DJMixCrawler = (() => {
           }
         }
       }
+
+      if (r >= requestedRounds) {
+        selection = await curate();
+        if (selection.picked.length >= selection.needed) break;
+      }
     }
 
-    onProgress({
-      round: rounds,
-      totalRounds: rounds,
-      phase: "Scoring Vibe DNA & curating final tracks…",
-      candidates: [...graph.nodes.values()].filter((n) => n.type === "track").length,
-      artistsExpanded: expandedArtists.size,
-    });
+    async function curate() {
+      onProgress({
+        round: rounds,
+        totalRounds: rounds,
+        phase: "Scoring Vibe DNA & curating final tracks…",
+        candidates: [...graph.nodes.values()].filter((n) => n.type === "track").length,
+        artistsExpanded: expandedArtists.size,
+      });
 
-    const { scores } = scoreGraph();
-    const candidates = [...scores.values()].filter(c => !fromSource(c.track) && available(c.track));
+      const { scores } = scoreGraph();
+      const candidates = [...scores.values()].filter(c => !fromSource(c.track) && available(c.track));
 
-    candidates.sort((a, b) => b.debiased - a.debiased);
-    const enrichPool = candidates.slice(0, Math.max(targetSize * 3, 120));
-    if (adapter.enrichAudioFeatures) {
-      const missingIds = enrichPool
-        .filter((c) => audioDimensions(c.track) < 3)
-        .map((c) => trackIdFromUri(c.track.uri))
-        .filter(Boolean);
-      if (missingIds.length) {
-        const featMap = await adapter.enrichAudioFeatures(missingIds);
-        for (const c of enrichPool) {
-          const f = featMap?.[trackIdFromUri(c.track.uri)];
-          if (f) enrich(c.track, f);
+      candidates.sort((a, b) => b.debiased - a.debiased);
+      const enrichPool = candidates.slice(0, Math.max(targetSize * 3, 120));
+      await hydrate(enrichPool);
+
+      const maxDeb = enrichPool.reduce((m, c) => Math.max(m, c.debiased), 1e-9);
+      const omega = modeCfg.omega;
+      // Cluster fit rejects outliers. Within the cluster, also reward proximity
+      // to an actual reference so popularity debiasing cannot dominate near ties.
+      const references = seedTracks.map(extractVibeVector);
+      function nearestReference(vec) {
+        let nearest = Infinity;
+        for (const ref of references) {
+          if (vec.vals.slice(0, -1).filter((v,i) => fin(v) && fin(ref.vals[i])).length < 3) continue;
+          const d2 = weightedDistSq(vec, ref);
+          if (d2 != null) nearest = Math.min(nearest, d2);
         }
+        return nearest;
       }
-    }
-
-    const maxDeb = enrichPool.reduce((m, c) => Math.max(m, c.debiased), 1e-9);
-    const omega = modeCfg.omega;
-    // Cluster fit rejects outliers. Within the cluster, also reward proximity
-    // to an actual reference so popularity debiasing cannot dominate near ties.
-    const references = seedTracks.map(extractVibeVector);
-    function nearestReference(vec) {
-      let nearest = Infinity;
-      for (const ref of references) {
-        if (vec.vals.slice(0, -1).filter((v,i) => fin(v) && fin(ref.vals[i])).length < 3) continue;
-        const d2 = weightedDistSq(vec, ref);
-        if (d2 != null) nearest = Math.min(nearest, d2);
+      function relevance(c, gate, nearest) {
+        const normGraph = clamp(Math.pow(c.debiased / maxDeb, 0.55), 0.03, 1);
+        // Missing data should not look like an excellent local match. A
+        // partial observation gets less influence than a complete profile.
+        const coverage = audioDimensions(c.track) / (PRIOR_WEIGHTS.length - 1);
+        const local = fin(nearest) ? Math.exp(-nearest / 2) * (0.6 + 0.4 * coverage)
+          : vibeModel.hasFeatures ? 0 : gate;
+        return Math.pow(normGraph, 1 - omega) * Math.pow(gate, omega) * (1 - omega + omega * local);
       }
-      return nearest;
-    }
-    function relevance(c, gate, nearest) {
-      const normGraph = clamp(Math.pow(c.debiased / maxDeb, 0.55), 0.03, 1);
-      const local = fin(nearest) ? Math.exp(-nearest / 2) : gate;
-      return Math.pow(normGraph, 1 - omega) * Math.pow(gate, omega) * (1 - omega + omega * local);
-    }
 
-    const finalSeedTracks = includeSeeds
-      ? seedTracks.slice(0, Math.max(1, Math.min(seedTracks.length, Math.floor(targetSize * 0.20))))
-      : [];
-    let discoveryPool = enrichPool.filter(c => {
-      const nearest = nearestReference(extractVibeVector(c.track));
-      const gate = vibeGate(c.track, vibeModel, modeCfg.sigmaVibe);
-      // Use the same scale as vibeGate, but compare to an actual reference.
-      // A centroid between distant styles can describe neither seed.
-      const best = Math.exp(-nearest / (2 * PRIOR_WEIGHTS.length * modeCfg.sigmaVibe ** 2));
-      if (mode === "tight") {
-        if (best < modeCfg.vibeMin) return false;
-      } else if (fin(nearest) && Math.max(best, gate) < modeCfg.vibeMin) {
-        return false;
+      const finalSeedTracks = includeSeeds
+        ? seedTracks.slice(0, Math.max(1, Math.min(seedTracks.length, Math.floor(targetSize * 0.20))))
+        : [];
+      const eligible = c => {
+        const nearest = nearestReference(extractVibeVector(c.track));
+        const gate = vibeGate(c.track, vibeModel, modeCfg.sigmaVibe);
+        // Use the same scale as vibeGate, but compare to an actual reference.
+        // A centroid between distant styles can describe neither seed.
+        const best = Math.exp(-nearest / (2 * PRIOR_WEIGHTS.length * modeCfg.sigmaVibe ** 2));
+        if (mode === "tight") {
+          if (best < modeCfg.vibeMin) return false;
+        } else if (fin(nearest) && Math.max(best, gate) < modeCfg.vibeMin) {
+          return false;
+        }
+        c.vibeGate = mode === "tight" ? best : gate;
+        c.rel = relevance(c, c.vibeGate, nearest);
+        return true;
+      };
+      const needed = Math.max(0, targetSize - finalSeedTracks.length);
+      const options = {
+        mode,
+        seedArtistIds: [...seedArtistIds],
+        singleArtistSeed: seeds.length === 1 && seeds[0].type === "artist",
+      };
+      const matches = enrichPool.filter(eligible);
+      function selectStrict() {
+        let discoveryPool = matches;
+        if (expandedArtists.size >= 2) {
+          const vetted = matches.filter(c => c.inSeedHood || c.triangles >= 2 || c.distinctTypes >= 2);
+          if (vetted.length >= Math.min(targetSize, 12)) discoveryPool = vetted;
+        }
+        const picked = selectMMR(discoveryPool, needed, { ...options, strictDiversity: true });
+        return { picked, discoveryPool };
       }
-      c.vibeGate = mode === "tight" ? best : gate;
-      c.rel = relevance(c, c.vibeGate, nearest);
-      return true;
-    });
 
-    // 2) Scene-anchor vetting in tight mode (or when plenty of verified scene tracks exist)
-    if (expandedArtists.size >= 2) {
-      const sceneVetted = discoveryPool.filter((c) => c.inSeedHood || c.triangles >= 2 || c.distinctTypes >= 2);
-      if (sceneVetted.length >= Math.min(targetSize, 12)) discoveryPool = sceneVetted;
+      // Count usable picks after artist and album caps. One prolific artist
+      // can otherwise fill the entire shortlist and hide available alternatives.
+      let { picked, discoveryPool } = selectStrict();
+      if (adaptive && picked.length < needed && candidates.length > enrichPool.length) {
+        const counts = new Map();
+        function rankByArtist(c) {
+          const key = artistKey(c.track);
+          const rank = counts.get(key) || 0;
+          counts.set(key, rank + 1);
+          return { c, rank };
+        }
+        picked.forEach(rankByArtist);
+        const next = candidates.slice(enrichPool.length).map(rankByArtist)
+          .sort((a, b) => a.rank - b.rank).slice(0, Math.max(100, targetSize)).map(x => x.c);
+        await hydrate(next);
+        enrichPool.push(...next);
+        matches.push(...next.filter(eligible));
+        ({ picked, discoveryPool } = selectStrict());
+      }
+      return { picked, options, discoveryPool, needed, enrichPool, finalSeedTracks };
     }
 
-    const needed = Math.max(0, targetSize - finalSeedTracks.length);
-    const picked = selectMMR(discoveryPool, needed, {
-      mode,
-      seedArtistIds: [...seedArtistIds],
-      singleArtistSeed: seeds.length === 1 && seeds[0].type === "artist",
-    });
-
+    const { options, discoveryPool, needed, enrichPool, finalSeedTracks } = selection;
+    let picked = selection.picked;
+    if (!opts.strictDiversity && picked.length < needed && discoveryPool.length > picked.length) {
+      picked = selectMMR(discoveryPool, needed, options);
+    }
     const tracks = [...finalSeedTracks, ...picked.map((p) => p.track)];
     const roundBreakdown = { 0: finalSeedTracks.length, 1: 0, 2: 0, 3: 0, 4: 0 };
     for (const p of picked) {
-      const rb = clamp(p.round || 1, 1, 4);
-      roundBreakdown[rb]++;
+      const rb = p.round || 1;
+      roundBreakdown[rb] = (roundBreakdown[rb] || 0) + 1;
     }
 
     return {
@@ -4558,6 +4641,9 @@ const DJMixCrawler = (() => {
       stats: {
         mode,
         rounds,
+        requestedRounds,
+        extraRounds: rounds - requestedRounds,
+        diversityRelaxed: picked.length > selection.picked.length,
         artistsExpanded: expandedArtists.size,
         albumsScanned: expandedAlbums.size,
         playlistsScanned: 0, // Zero user playlists crawled
@@ -4695,7 +4781,7 @@ const DJMixCrawler = (() => {
 
 // Spicetify transport adapter for DJMixCrawler v2 (Zero User Playlists).
 // Uses ONLY musical/editorial Spotify signals:
-// - Spicetify.GraphQL Pathfinder (queryArtistOverview, queryArtistDiscographyAlbums/Singles, getAlbum, queryTrackCreditsGroupedModal)
+// - Spicetify.GraphQL Pathfinder (queryArtistOverview, getAlbum, queryTrackCreditsGroupedModal)
 // - Spicetify.CosmosAsync + Bearer-token Web API fallback (tracks, artists, albums)
 // - Platform.PlaylistAPI ONLY when the user explicitly supplies their own playlist as a seed.
 const DJMixCrawlerAdapter = (() => {
@@ -4724,6 +4810,7 @@ const DJMixCrawlerAdapter = (() => {
     const Platform = Spicetify.Platform;
     const spQueue = Crawler.createQueue({ concurrency: 4, minIntervalMs: 260 });
     const mem = new Map();
+    const pending = new Map();
     const diag = { calls: 0, ok: 0, failures: 0, creditsRequested: 0, creditsFound: 0, errors: [] };
 
     const durations = [];
@@ -4751,9 +4838,20 @@ const DJMixCrawlerAdapter = (() => {
     const cached = async (key, fn) => {
       if (mem.has(key)) return mem.get(key);
       const failures = diag.failures;
-      const val = await fn();
-      if (diag.failures === failures && val && (!Array.isArray(val) || val.length)) mem.set(key, val);
-      return val;
+      if (pending.has(key)) return pending.get(key);
+      const task = fn();
+      pending.set(key, task);
+      try {
+        const val = await task;
+        if (diag.failures === failures && val && (!Array.isArray(val) || val.length)) {
+          // Artist overviews can include a large discography on long playlist scans.
+          if (mem.size >= 192) mem.delete(mem.keys().next().value);
+          mem.set(key, val);
+        }
+        return val;
+      } finally {
+        pending.delete(key);
+      }
     };
 
     function readLocalCache(key) {
@@ -4799,7 +4897,8 @@ const DJMixCrawlerAdapter = (() => {
             checkQuota();
             const tok = await getToken(false);
             if (tok) {
-              const r = await request(() => fetch(url, { headers: { Authorization: `Bearer ${tok}` } }));
+              const r = await request(() => fetch(url, { headers: { Authorization: `Bearer ${tok}` },
+                signal: globalThis.AbortSignal?.timeout?.(12000) }));
               if (r.ok) {
                 const json = await r.json();
                 diag.ok++;
@@ -4861,6 +4960,8 @@ const DJMixCrawlerAdapter = (() => {
       return null;
     }
 
+    const itemsOf = value => Array.isArray(value) ? value : Array.isArray(value?.items) ? value.items : [];
+
     function parseYearFromRelease(obj) {
       if (!obj) return null;
       if (typeof obj.year === "number" && obj.year > 1900 && obj.year < 2100) return obj.year;
@@ -4904,12 +5005,12 @@ const DJMixCrawlerAdapter = (() => {
       const durMs = t.duration?.totalMilliseconds ?? t.duration?.milliseconds ?? t.duration_ms ?? null;
       const albObj = t.albumOfTrack || t.album || albumCtx || {};
       const yr = parseYearFromRelease(albObj) ?? parseYearFromRelease(t.release) ?? albumCtx?.year ?? null;
-      const albTypeRaw = albObj.type || albObj.album_type || albumCtx?.type || "";
+      const albTypeRaw = albObj.album_type || albObj.type || albumCtx?.type || "";
       const albumType = albTypeRaw ? String(albTypeRaw).toLowerCase() : null;
       const albumName = albObj.name || albumCtx?.name || "";
       const albumUri = albObj.uri || albumCtx?.uri || "";
       const label = albObj.label || albumCtx?.label || null;
-      const albumArtistIds = (albObj.artists?.items || albObj.artists || albumCtx?.artistIds || [])
+      const albumArtistIds = itemsOf(albObj.artists ?? albumCtx?.artistIds)
         .map((a) => (typeof a === "string" ? a : normArtistUri(a)))
         .filter(Boolean);
 
@@ -4952,11 +5053,11 @@ const DJMixCrawlerAdapter = (() => {
         const list = item?.releases?.items || (item?.uri ? [item] : []);
         for (const r of list) {
           if (!r?.uri || !/^spotify:album:[a-zA-Z0-9_]+$/.test(r.uri)) continue;
-          const rType = String(r.type || fallbackType || "").toLowerCase();
-          if (rType === "compilation") continue;
-          const rArtists = (r.artists?.items || r.artists || []).map(normArtistUri).filter(Boolean);
+          const rType = String(r.album_type || r.type || fallbackType || "").toLowerCase();
+          if (rType === "compilation" || r.album_group === "compilation" || !Crawler.available(r)) continue;
+          const rArtists = itemsOf(r.artists).map(normArtistUri).filter(Boolean);
           if (rArtists.includes(VARIOUS_ARTISTS_ID)) continue;
-          const rNames = (r.artists?.items || r.artists || []).map((a) => a.profile?.name || a.name || "");
+          const rNames = itemsOf(r.artists).map((a) => a?.profile?.name || a?.name || "");
           if (rNames.some((n) => /^various artists$/i.test(n))) continue;
           out.push({
             uri: r.uri,
@@ -4971,6 +5072,24 @@ const DJMixCrawlerAdapter = (() => {
       }
       return out;
     }
+
+    function artistGenres(artist) {
+      const raw = artist?.profile?.genres ?? artist?.genres;
+      const tags = new Map();
+      for (const entry of itemsOf(raw)) {
+        const name = typeof entry === "string" ? entry : entry?.name;
+        if (typeof name === "string" && name.trim()) tags.set(name.trim().toLowerCase(), name.trim());
+      }
+      return [...tags.values()];
+    }
+
+    const overview = uri => cached(`overview:${uri}`, async () => {
+      if (!findGqlDef("queryArtistOverview")) return null;
+      const data = await gqlCall(["queryArtistOverview"], { uri, locale: "", includePrerelease: false, preReleaseV2: false, includeMusicVideoPreviews: false });
+      return data?.artistUnion || (await gqlCall(["queryArtistOverview"], { uri, locale: "" }))?.artistUnion;
+    });
+
+    const webArtist = id => cached(`webArtist:${id}`, () => cosmosGet(`https://api.spotify.com/v1/artists/${id}`));
 
     const adapter = {
       getDiagnostics: () => ({
@@ -5001,18 +5120,25 @@ const DJMixCrawlerAdapter = (() => {
         return gqlTr || null;
       }),
 
+      // A missing genre is unknown. Avoid loading discography and top-track fallbacks for filters.
+      getArtistGenres: (uri) => cached(`genres:${uri}`, async () => {
+        if (!/^spotify:artist:[a-zA-Z0-9]+$/.test(uri)) return null;
+        const known = mem.get(`art:${uri}`)?.genres;
+        if (known?.length) return known;
+        const genres = artistGenres(await overview(uri));
+        if (genres.length) return genres;
+        const fallback = artistGenres(await webArtist(Crawler.artistIdFromUri(uri)));
+        return fallback.length ? fallback : null;
+      }),
+
       getArtistGraph: (artistUri) => cached(`art:${artistUri}`, async () => {
         const id = Crawler.artistIdFromUri(artistUri);
-        let data = await gqlCall(["queryArtistOverview"], { uri: artistUri, locale: "", includePrerelease: false, preReleaseV2: false, includeMusicVideoPreviews: false });
-        if (!data?.artistUnion) {
-          data = await gqlCall(["queryArtistOverview"], { uri: artistUri, locale: "" });
-        }
-        const u = data?.artistUnion;
+        const u = await overview(artistUri);
         let name = u?.profile?.name || "";
-        let genres = (u?.profile?.genres?.items || []).map(g => g.name || g).filter(g => typeof g === "string");
+        let genres = mem.get(`genres:${artistUri}`) || artistGenres(u);
         let followers = u?.stats?.followers ?? null;
         let topTracks = (u?.discography?.topTracks?.items || [])
-          .map((it) => normTrack(it.track || it))
+          .map((it) => normTrack(it))
           .filter(Boolean);
         let relatedArtists = (u?.relatedContent?.relatedArtists?.items || [])
           .map((raw) => {
@@ -5032,10 +5158,10 @@ const DJMixCrawlerAdapter = (() => {
 
         // Supplement with Web API /v1/artists/{id} for genres/followers/fallback metadata
         if (id && (!name || !topTracks.length)) {
-          const webArt = await cosmosGet(`https://api.spotify.com/v1/artists/${id}`);
+          const webArt = await webArtist(id);
           if (webArt) {
             if (!name && webArt.name) name = webArt.name;
-            if (Array.isArray(webArt.genres) && webArt.genres.length) genres = webArt.genres;
+            if (!genres.length) genres = artistGenres(webArt);
             if (followers == null && typeof webArt.followers?.total === "number") followers = webArt.followers.total;
           }
           if (!topTracks.length) {
@@ -5043,10 +5169,10 @@ const DJMixCrawlerAdapter = (() => {
               || await cosmosGet(`https://api.spotify.com/v1/artists/${id}/top-tracks`);
             topTracks = (webTop?.tracks || []).map((t) => normTrack(t)).filter(Boolean);
           }
-          if (!albums.length) {
-            const webAlb = await cosmosGet(`https://api.spotify.com/v1/artists/${id}/albums?include_groups=album,single&limit=10`);
-            for (const a of extractReleases(webAlb?.items || [], null)) albums.push(a);
-          }
+        }
+        if (id && !albums.length) {
+          const webAlb = await cosmosGet(`https://api.spotify.com/v1/artists/${id}/albums?include_groups=album,single&limit=10`);
+          albums.push(...extractReleases(webAlb?.items));
         }
 
         if (!name && !topTracks.length && !relatedArtists.length && !albums.length) return null;
@@ -5063,46 +5189,44 @@ const DJMixCrawlerAdapter = (() => {
       }),
 
       getAlbumTracks: (albumUri) => cached(`alb:${albumUri}`, async () => {
+        const id = /^spotify:album:([a-zA-Z0-9_]+)$/.exec(albumUri)?.[1];
+        const empty = { uri: albumUri, type: "album", tracks: [] };
+        if (!id) return empty;
+        const url = `https://api.spotify.com/v1/albums/${id}`;
         const data = await gqlCall(["getAlbum", "queryAlbumTracks"], { uri: albumUri, locale: "", offset: 0, limit: 50 }, { persistCache: true });
-        const u = data?.albumUnion;
-        if (u) {
-          const albType = String(u.type || "album").toLowerCase();
-          if (albType === "compilation") return { uri: albumUri, type: "compilation", tracks: [] };
-          const albArtists = (u.artists?.items || []).map(normArtistUri).filter(Boolean);
-          if (albArtists.includes(VARIOUS_ARTISTS_ID)) return { uri: albumUri, type: "compilation", tracks: [] };
-          const ctx = {
-            uri: albumUri,
-            name: u.name || "",
-            type: albType,
-            label: u.label || null,
-            year: parseYearFromRelease(u),
-            artistIds: albArtists,
-          };
-          const items = u.tracksV2?.items || u.tracks?.items || [];
-          const tracks = items.map((it) => normTrack(it.track || it, ctx)).filter(Boolean);
-          return { ...ctx, tracks };
+        let album = data?.albumUnion;
+        if (album && !Crawler.available(album)) return empty;
+        if (String(album?.type).toLowerCase() === "compilation") return { ...empty, type: "compilation" };
+        let page = album?.tracksV2 || album?.tracks;
+        // Some clients expose album metadata without its track connection.
+        if (!page?.items?.length) {
+          album = await cosmosGet(url);
+          page = album?.tracks;
         }
-        const id = String(albumUri || "").split(":")[2];
-        if (id) {
-          const web = await cosmosGet(`https://api.spotify.com/v1/albums/${id}`);
-          if (web) {
-            const albType = String(web.album_type || "album").toLowerCase();
-            if (albType === "compilation") return { uri: albumUri, type: "compilation", tracks: [] };
-            const albArtists = (web.artists || []).map(normArtistUri).filter(Boolean);
-            if (albArtists.includes(VARIOUS_ARTISTS_ID)) return { uri: albumUri, type: "compilation", tracks: [] };
-            const ctx = {
-              uri: albumUri,
-              name: web.name || "",
-              type: albType,
-              label: web.label || null,
-              year: parseYearFromRelease(web),
-              artistIds: albArtists,
-            };
-            const tracks = (web.tracks?.items || []).map((t) => normTrack(t, ctx)).filter(Boolean);
-            return { ...ctx, tracks };
+        if (!album || !Crawler.available(album)) return empty;
+        const artists = itemsOf(album.artists);
+        const artistIds = artists.map(normArtistUri).filter(Boolean);
+        const type = String(album.album_type || album.type || "album").toLowerCase();
+        if (type === "compilation" || artistIds.includes(VARIOUS_ARTISTS_ID))
+          return { ...empty, type: "compilation" };
+        const ctx = { uri: albumUri, name: album.name || "", type, label: album.label || null,
+          year: parseYearFromRelease(album), artistIds };
+        const tracks = new Map();
+        // Count raw rows for offsets, including unavailable and repeated tracks.
+        // Bound very long releases and never follow URLs from catalog payloads.
+        let offset = 0;
+        const total = page?.totalCount ?? page?.total ?? album.total_tracks;
+        for (let i = 0; i < 3; i++) {
+          if (i) page = await cosmosGet(`${url}/tracks?offset=${offset}&limit=50`);
+          if (!Array.isArray(page?.items) || !page.items.length || (page.offset ?? offset) !== offset) break;
+          for (const item of page.items) {
+            const track = normTrack(item, ctx);
+            if (track && !tracks.has(track.uri)) tracks.set(track.uri, track);
           }
+          offset += page.items.length;
+          if (Number.isInteger(total) ? offset >= total : !page.next) break;
         }
-        return { uri: albumUri, type: "album", tracks: [] };
+        return { ...ctx, tracks: [...tracks.values()] };
       }),
 
       getTrackCredits: (trackUriOrId) => cached(`cr:${trackUriOrId}`, async () => {
@@ -5399,6 +5523,102 @@ const DJMixTransitions = (() => {
   }
   return {intervals,clashMs,plan,recipe,save,context,collision};
 })();
+// A filter describes what to keep. Missing evidence on any active dimension
+// protects the row, even if a different dimension is outside the requested range.
+const DJMixFilter = (() => {
+  const labels = values => [...new Set((values || []).filter(x => typeof x === "string")
+    .map(x => x.trim().toLowerCase()).filter(Boolean))];
+  const supported = t => (t.type == null || t.type === "track") &&
+    /^spotify:track:[a-zA-Z0-9]+$/.test(t.uri) && !t.isLocal && !t.is_local;
+  const unit = x => Number.isFinite(x) && x >= 0 && x <= 1;
+  const positive = x => Number.isFinite(x) && x > 0;
+  const year = x => Number.isInteger(x) && x >= 1000 && x <= 9999;
+
+  function classify(tracks, Core) {
+    return tracks.map(t => {
+      const features = {};
+      for (const key of ["energy", "danceability", "acousticness", "instrumentalness", "speechiness", "valence"])
+        if (unit(t[key])) features[key] = t[key];
+      if (positive(t.bpm)) features.bpm = t.bpm;
+      if (positive(t.durationMs)) features.durationMs = t.durationMs;
+      return {
+        ...t,
+        genres: labels(t.genres),
+        vibe: supported(t) ? Core.classifyTrackVibe(features)?.top ?? null : null,
+      };
+    });
+  }
+
+  function evaluate(tracks, filters = {}) {
+    const vibes = new Set(labels(filters.vibes)), genres = new Set(labels(filters.genres));
+    const bounds = [
+      ["bpm", filters.minBpm, filters.maxBpm, positive],
+      ["year", filters.minYear, filters.maxYear, year],
+      ["energy", filters.minEnergy, filters.maxEnergy, unit],
+    ].filter(([, min, max]) => min != null || max != null);
+    for (const [field, min, max, valid] of bounds) {
+      if ((min != null && !valid(min)) || (max != null && !valid(max)) ||
+          (min != null && max != null && min > max)) throw Error("Invalid " + field + " range");
+    }
+
+    const keep = [], remove = [], unknown = [];
+    for (const t of tracks) {
+      let missing = !supported(t), matches = true;
+      if (vibes.size && !t.vibe) missing = true;
+      else if (vibes.size && !vibes.has(t.vibe)) matches = false;
+      if (genres.size && !t.genres?.some(g => genres.has(g))) {
+        if (!t.genres?.length || t.genresIncomplete) missing = true;
+        else matches = false;
+      }
+      for (const [field, min, max, valid] of bounds) {
+        const x = t[field];
+        if (!valid(x)) missing = true;
+        else if ((min != null && x < min) || (max != null && x > max)) matches = false;
+      }
+      if (missing) unknown.push(t);
+      (missing || matches ? keep : remove).push(t);
+    }
+    return { keep, remove, unknown };
+  }
+
+  const same = (a, b) => a.length === b.length &&
+    a.every((e, i) => e.uid === b[i].uid && e.uri === b[i].uri);
+
+  // The caller holds the playlist lock and supplies the confirmed preview.
+  // Spotify uses URI-based removal when no row UID is supplied.
+  async function removeVerified(uri, snapshot, remove, playlists, api) {
+    const before = snapshot.items.map(({ uid, uri }) => ({ uid, uri }));
+    const rows = snapshot.items.filter(supported);
+    const byUid = new Map(rows.map(t => [t.uid, t.uri]));
+    const targets = remove.map(({ uid, uri }) => ({ uid, uri }));
+    if (before.some(t => typeof t.uid !== "string" || !t.uid.trim() || !t.uri) ||
+        new Set(before.map(t => t.uid)).size !== before.length ||
+        targets.some(t => !t.uri || byUid.get(t.uid) !== t.uri || !byUid.delete(t.uid)))
+      throw Error("Cannot verify playlist entries for removal");
+    if (!targets.length) return snapshot;
+    const removed = new Set(targets.map(t => t.uid));
+    const expected = before.filter(t => !removed.has(t.uid));
+    if (!expected.length) throw Error("Cannot remove the entire playlist");
+    const current = await playlists.read(uri);
+    if (!same(before, current.items)) throw Error("Playlist changed since preview. No removals sent.");
+
+    // One write only. A stale read may be retried, never the removal itself.
+    try {
+      await api.remove(uri, targets);
+      for (const delay of [0, 150, 350, 750, 1250]) {
+        if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+        const after = await playlists.read(uri);
+        if (same(expected, after.items)) return after;
+        if (!same(before, after.items)) throw Error("Unexpected playlist changes.");
+      }
+      throw Error("Spotify still shows the old playlist.");
+    } catch (e) {
+      throw Error("Removal unconfirmed. Check Custom order before retrying. " + e.message);
+    }
+  }
+
+  return { classify, evaluate, removeVerified };
+})();
 // Keep extension styles local to the confirmation and transient progress strip.
 const DJMixUI = (() => {
   const style = document.createElement("style");
@@ -5433,6 +5653,16 @@ dialog.djm-confirm{margin:auto;padding:22px;width:min(496px,calc(100vw - 28px));
 .djm-confirm .djm-review small{display:block;color:#c5c5c5;margin-top:3px}
 .djm-confirm input[type=number]{width:110px;color:white;background:#131313;padding:6px;border:1px solid #666;border-radius:6px}
 .djm-confirm input[type=checkbox]{accent-color:#1ed760}
+.djm-filter h2{overflow-wrap:anywhere}
+.djm-filter strong{font-size:14px}
+.djm-filter .djm-range{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;align-items:center;margin:7px 0}
+.djm-filter .djm-range input[type=number],.djm-filter input[type=text]{width:100%;box-sizing:border-box;min-width:0;font:inherit;color:#fff;background:#151515;padding:8px 10px;border:1px solid #555;border-radius:8px;color-scheme:dark}
+.djm-filter input[type=text]{max-width:62%}
+.djm-filter .djm-dna{margin:14px 0 4px;color:#7ff5ab;font-weight:700;font-size:13px}
+.djm-filter .djm-pills{max-height:164px}
+.djm-filter .djm-vibes{max-height:none}
+.djm-filter .djm-pills:empty{display:none}
+.djm-filter button:disabled{opacity:.58;cursor:default}
 dialog.djm-confirm.djm-tune{width:min(568px,calc(100vw - 28px))}
 .djm-confirm .djm-listen,.djm-confirm .djm-nav,.djm-confirm .djm-tabs{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
 .djm-confirm .djm-tabs{margin:10px 0 6px}
@@ -5634,7 +5864,7 @@ dialog.djm-confirm.djm-tune{width:min(568px,calc(100vw - 28px))}
     return list;
   }
 
-  function confirm(name, action, count, review) {
+  function confirm(name, action, count, review, offerBalanced = false) {
     const dialog = element("dialog", "", "djm-confirm");
     dialog.setAttribute("aria-label", action);
     const brand = element("div", "", "djm-brand");
@@ -5728,15 +5958,189 @@ dialog.djm-confirm.djm-tune{width:min(568px,calc(100vw - 28px))}
     }
     cancel.onclick = () => dialog.close();
     accept.onclick = () => { if (!accept.disabled) dialog.close("apply"); };
-    actions.append(cancel, accept);
+    actions.append(cancel);
+    if (offerBalanced) {
+      dialog.append(element("p", "Try Balanced to search again with broader matches. You can review the count before saving."));
+      const retry = element("button", "Try Balanced");
+      retry.onclick = () => dialog.close("balanced");
+      actions.append(retry);
+    }
+    actions.append(accept);
     dialog.append(actions);
     document.body.append(dialog);
     return new Promise((resolve) => {
       dialog.onclose = () => {
         closed = true;
         dialog.remove();
+        if (offerBalanced && dialog.returnValue === "balanced") return resolve("balanced");
         resolve(dialog.returnValue === "apply" && (current ?? true));
       };
+      dialog.showModal();
+    });
+  }
+
+  function filterModal(snapshot, tracks, tagGenres) {
+    const dialog = element("dialog", "", "djm-confirm djm-filter");
+    dialog.setAttribute("aria-label", "Filter playlist");
+    const brand = element("div", "", "djm-brand");
+    brand.append(element("i", "", "djm-disc"), element("span", "DJ Mix · Filter playlist"));
+    const controls = element("div"), summary = element("div", "", "djm-dna");
+    summary.setAttribute("aria-live", "polite");
+    const preview = element("div"), note = element("p"), footer = element("footer");
+    const back = element("button", "Cancel"), next = element("button", "Review");
+    footer.append(back, next);
+    dialog.append(brand, element("h2", snapshot.name), controls, summary, preview, note, footer);
+    let classified = DJMixFilter.classify(tracks, DJMixCore);
+    let closed = false, loading = false, review = null, result = null;
+    const vibes = new Set(), genres = new Set();
+    const vibeList = element("div", "", "djm-pills djm-vibes"), genreList = element("div", "", "djm-pills");
+    const tags = element("button", "Load artist genres", "djm-pill");
+    function choices(list, selected, values, names = {}) {
+      const counts = new Map();
+      for (const v of values) if (v) counts.set(v, (counts.get(v) || 0) + 1);
+      for (const [id, n] of [...counts].sort((a,b) => b[1] - a[1])) {
+        const btn = element("button", (names[id] || id) + " · " + n, "djm-pill");
+        btn.setAttribute("aria-pressed", "false");
+        btn.onclick = () => {
+          if (selected.has(id)) selected.delete(id);
+          else selected.add(id);
+          btn.setAttribute("aria-pressed", String(selected.has(id)));
+          btn.className = "djm-pill" + (selected.has(id) ? " is-cur" : "");
+          update();
+        };
+        list.append(btn);
+      }
+      return counts.size;
+    }
+    const labels = Object.fromEntries(DJMixCore.VIBE_ARCHETYPES.map(v => [v.id, v.label]));
+    controls.append(element("p", "Keep any selected vibe and any selected genre within your ranges."),
+      element("strong", "Estimated vibe"), vibeList, tags, genreList);
+    if (!choices(vibeList, vibes, classified.map(t => t.vibe), labels))
+      vibeList.append(element("small", "Not enough audio data", "djm-status"));
+    tags.onclick = async () => {
+      loading = tags.disabled = true;
+      update();
+      try {
+        const tagged = await tagGenres(tracks, (n, total) => {
+          tags.textContent = "Reading artists · " + n + " / " + total;
+        }, () => closed);
+        if (closed) return;
+        classified = DJMixFilter.classify(tagged, DJMixCore);
+        tags.textContent = choices(genreList, genres, classified.flatMap(t => t.genres))
+          ? "Artist genres" : "No artist genres available";
+      } catch {
+        tags.textContent = "Genres unavailable · Retry";
+        tags.disabled = false;
+      } finally {
+        loading = false;
+        if (!closed) update();
+      }
+    };
+    const fields = [];
+    for (const [key, label, scale] of [["Bpm","BPM",1], ["Energy","Energy %",100], ["Year","Year",1]]) {
+      const row = element("div", "", "djm-range");
+      row.append(element("strong", label));
+      for (const bound of ["min","max"]) {
+        const input = element("input");
+        input.type = "number";
+        input.step = key === "Bpm" ? "any" : "1";
+        input.placeholder = bound;
+        input.setAttribute("aria-label", label + " " + bound);
+        input.oninput = () => update();
+        row.append(input);
+        fields.push({input, key: bound + key, scale});
+      }
+      controls.append(row);
+    }
+    const target = element("select"), targetRow = element("label", "Destination");
+    for (const [value, text] of [["copy","New playlist"],["existing","Current playlist"]]) {
+      const option = element("option", text);
+      option.value = value;
+      option.disabled = value === "existing" && !snapshot.canEdit;
+      target.append(option);
+    }
+    target.onchange = () => update();
+    targetRow.append(target);
+    const name = element("input"), nameRow = element("label", "Name");
+    name.type = "text";
+    name.maxLength = 100;
+    name.value = (snapshot.name + " · Filtered").slice(0,100);
+    name.oninput = () => update();
+    nameRow.append(name);
+    controls.append(targetRow, nameRow);
+    const tracksByUid = new Set(tracks.map(t => t.uid));
+    const other = snapshot.items.filter(t => !tracksByUid.has(t.uid));
+    function update() {
+      const existing = target.value === "existing";
+      nameRow.style.display = existing ? "none" : "";
+      const rules = { vibes: [...vibes], genres: [...genres] };
+      next.disabled = true;
+      note.textContent = existing ? "Unclassified entries stay in place. Review removals before saving."
+        : "Only matches are copied. The copy gets new dates and attribution.";
+      try {
+        for (const {input, key, scale} of fields) {
+          if (input.validity?.badInput || input.validity?.stepMismatch) throw Error("Check your ranges");
+          if (input.value) rules[key] = Number(input.value) / scale;
+        }
+        const {keep, remove, unknown} = DJMixFilter.evaluate(classified, rules);
+        const matches = keep.length - unknown.length;
+        summary.textContent = matches + " matches · " + remove.length + " outside · " +
+          (unknown.length + other.length) + " unclassified";
+        next.disabled = loading || !matches || (existing ? !remove.length || !snapshot.canEdit : !name.value.trim()) ||
+          (!vibes.size && !genres.size && Object.keys(rules).length === 2);
+        return { existing, name: name.value.trim(), classified, rules, keep, remove, unknown };
+      } catch (e) { summary.textContent = e.message; }
+    }
+    function showGroup(label, rows, open) {
+      if (!rows.length) return;
+      const group = element("details"), list = element("div", "", "djm-review");
+      group.open = open;
+      group.append(element("summary", label + " · " + rows.length), list);
+      for (const t of rows) {
+        const row = element("div", t.title || t.name || t.uri);
+        row.append(element("small", [t.artists?.map(a => a.name || a).join(", "), labels[t.vibe],
+          t.genres?.join(", "), t.bpm && Math.round(t.bpm) + " BPM",
+          t.energy != null && Math.round(t.energy * 100) + "% energy", t.year].filter(Boolean).join(" · ")));
+        list.append(row);
+      }
+      preview.append(group);
+    }
+    back.onclick = () => {
+      if (!review) return dialog.close();
+      review = null;
+      preview.replaceChildren();
+      controls.hidden = false;
+      back.textContent = "Cancel";
+      next.textContent = "Review";
+      next.style.background = "";
+      update();
+    };
+    next.onclick = event => {
+      if (next.disabled || event?.detail > 1) return;
+      if (review) { result = review; return dialog.close(); }
+      const state = update();
+      if (!state || next.disabled) return;
+      review = state;
+      controls.hidden = true;
+      const { existing, keep, remove, unknown } = state;
+      const uncertain = new Set(unknown.map(t => t.uid));
+      const matches = keep.filter(t => !uncertain.has(t.uid));
+      if (existing) showGroup("Remove", remove, true);
+      showGroup(existing ? "Keep" : "Copy", matches, !existing);
+      showGroup(existing ? "Keep unclassified" : "Skip unclassified", unknown.concat(other), false);
+      note.textContent = existing
+        ? "This removes tracks for everyone. DJ Mix cannot undo removals. Remaining entries keep their dates and contributors."
+        : "Create “" + state.name + "” with new dates and attribution. The original stays untouched.";
+      back.textContent = "Back";
+      next.textContent = existing ? "Remove " + remove.length : "Create copy";
+      next.style.background = existing ? "#ff948e" : "";
+      dialog.scrollTop = 0;
+      back.focus?.();
+    };
+    update();
+    document.body.append(dialog);
+    return new Promise(resolve => {
+      dialog.onclose = () => { closed = true; dialog.remove(); resolve(result); };
       dialog.showModal();
     });
   }
@@ -5803,7 +6207,7 @@ dialog.djm-confirm.djm-tune{width:min(568px,calc(100vw - 28px))}
       return { row, sel };
     };
 
-    const roundsCtl = makeSelectRow("Crawl rounds", [[1, "1 round (fast)"], [2, "2 rounds"], [3, "3 rounds"], [4, "4 rounds (deep)"]], 3);
+    const roundsCtl = makeSelectRow("Initial rounds", [[1, "1 round (fast)"], [2, "2 rounds"], [3, "3 rounds"], [4, "4 rounds (deep)"]], 3);
     const sizeCtl = makeSelectRow("Target tracks", [[30, "30 tracks"], [50, "50 tracks"], [75, "75 tracks"], [100, "100 tracks"], [150, "150 tracks"]], 50);
     const modeCtl = makeSelectRow("Discovery mode", [
       ["tight", "Tight"],
@@ -5823,7 +6227,7 @@ dialog.djm-confirm.djm-tune{width:min(568px,calc(100vw - 28px))}
     const incSeedsCtl = checkRow("Include seed tracks", true);
     const autoMixCtl = checkRow("Order with DJ Mix", true);
 
-    const note = element("p", "Tight requires matching audio data and limits repeats. You can review a shorter result before creating it.");
+    const note = element("p", "If needed, DJ Mix searches up to two extra rounds, then allows more repeats by artist. Tight requires matching audio. Review any shortfall before saving.");
 
     clearBtn.onclick = () => { seeds = []; onClearSeeds?.(); renderSeeds(); };
     cancel.onclick = () => dialog.close();
@@ -6196,7 +6600,7 @@ dialog.djm-confirm.djm-tune{width:min(568px,calc(100vw - 28px))}
     });
   }
 
-  return { confirm, crawlerModal, progress, clear, tune, scanStatus };
+  return { confirm, filterModal, crawlerModal, progress, clear, tune, scanStatus };
 })();
 
 // Shared by DJ Mix, Undo and the Year column. Keep only the latest undo in memory.
@@ -6226,7 +6630,7 @@ const DJMixPlaylist = (() => {
 
   // One response for both capabilities and custom order. Reject truncated or
   // ambiguous reads instead of combining pages from different revisions.
-  async function read(uri, audio = false) {
+  async function read(uri, audio = false, { allowReadOnly = false } = {}) {
     const api = Spicetify.Platform.PlaylistAPI;
     let res;
     try {
@@ -6240,7 +6644,7 @@ const DJMixPlaylist = (() => {
       });
     }
     const { metadata, contents } = res;
-    if (metadata.canEditItems !== true) throw Error("playlist edit permission required");
+    if (!allowReadOnly && metadata.canEditItems !== true) throw Error("playlist edit permission required");
     const items = contents.items;
     if (!metadata.uri || id(metadata.uri) !== id(uri) || metadata.isLoaded !== true ||
         !Array.isArray(items) || items.length !== contents.totalLength ||
@@ -6253,6 +6657,7 @@ const DJMixPlaylist = (() => {
     const isMix = metadata.formatListData?.attributes?.mix === "true";
     return {
       name: metadata.name,
+      canEdit: metadata.canEditItems === true,
       isMix,
       customMix: metadata.isOwnedBySelf === true && isMix &&
         metadata.formatListData.attributes["mix-type"] !== "only-auto",
@@ -6451,6 +6856,11 @@ const DJMixPlaylist = (() => {
     return true;
   }
 
+  function forgetOrder(uri) {
+    interrupted.delete(id(uri));
+    if (undo && id(undo.uri) === id(uri)) undo = undefined;
+  }
+
   const canResume = uri => interrupted.has(id(uri));
   async function recover(uri, rollback = false) {
     const key = id(uri), saved = interrupted.get(key);
@@ -6482,7 +6892,7 @@ const DJMixPlaylist = (() => {
       Spicetify.showNotification("DJ Mix: previous order restored");
   }
 
-  return { audioOptions, exclusive, run, read, applyConfirmed, recover, canResume, canUndo, restore };
+  return { audioOptions, exclusive, run, read, forgetOrder, applyConfirmed, recover, canResume, canUndo, restore };
 })();
 
 // DJ Mix for Spicetify: "DJ Mix" in a playlist's context menu.
@@ -7037,6 +7447,64 @@ const DJMixPlaylist = (() => {
 
   const buildCrawlerAdapter = () => DJMixCrawlerAdapter.create({ Spicetify, Core, Crawler: DJMixCrawler, audioFeatures, getToken: token, log });
 
+  // Resolve artist tags only on demand. An untagged collaborator may still match.
+  async function tagGenres(tracks, progress, cancelled) {
+    const adapter = buildCrawlerAdapter();
+    const tags = new Map();
+    const ids = [...new Set(tracks.flatMap(t => t.artistIds)
+      .filter(id => /^spotify:artist:[a-zA-Z0-9]+$/.test(id)))];
+    let cursor = 0;
+    async function worker() {
+      while (cursor < ids.length && !cancelled()) {
+        const id = ids[cursor++];
+        const genres = await adapter.getArtistGenres(id);
+        tags.set(id, genres);
+        progress(tags.size, ids.length);
+      }
+    }
+    await Promise.all([worker(), worker()]);
+    return tracks.map(t => ({
+      ...t,
+      genres: [...new Set(t.artistIds.flatMap(id => tags.get(id) || []))],
+      genresIncomplete: !t.artistIds.length || t.artistIds.length < t.artists.length ||
+        t.artistIds.some(id => !tags.get(id)?.length),
+    }));
+  }
+
+  async function filterPlaylist(uri) {
+    DJMixUI.progress(uri, "Reading playlist", "Checking track metadata…");
+    const snapshot = await playlists.read(uri, true, { allowReadOnly: true });
+    const rows = snapshot.items.filter(t => supported(t) && !t.isLocal && !t.is_local);
+    const tracks = await describe(rows, (n, total) =>
+      DJMixUI.progress(uri, "Analyzing tracks", n + " / " + total));
+    if (!tracks.length) throw Error("No supported tracks to filter");
+    DJMixUI.clear(uri);
+    // Do not interpret a name used for mixer diversity as an artist ID.
+    tracks.forEach((track, i) => {
+      track.artistIds = (rows[i].artists || []).map(a =>
+        a.uri || (/^[a-zA-Z0-9]{22}$/.test(a.id) ? "spotify:artist:" + a.id : null)).filter(Boolean);
+    });
+    const choice = await DJMixUI.filterModal(snapshot, tracks, tagGenres);
+    if (!choice) return;
+    const { rules, classified, existing, name } = choice;
+    const { keep, remove, unknown } = DJMixFilter.evaluate(classified, rules);
+    const unverified = new Set(unknown.map(t => t.uid));
+    const matches = keep.filter(t => !unverified.has(t.uid));
+    if (!matches.length) throw Error("No confirmed matches");
+    if (existing) {
+      if (!snapshot.canEdit || !remove.length) throw Error("No editable selection");
+      DJMixUI.progress(uri, "Filtering playlist", "Verifying entries…");
+      await DJMixFilter.removeVerified(uri, snapshot, remove, playlists, Platform.PlaylistAPI);
+      playlists.forgetOrder(uri);
+      say("Removed " + remove.length + " tracks · Remaining order verified");
+    } else {
+      DJMixUI.progress(uri, "Creating filtered copy", name);
+      const copy = await createPlaylist([uri], name, matches.map(t => t.uri));
+      Platform.History.push(URI.fromString(copy).toURLPath(true));
+      say("Filtered copy verified · " + matches.length + " tracks");
+    }
+  }
+
   async function resolveSeedLabel(uri, type) {
     const adapter = buildCrawlerAdapter();
     try {
@@ -7084,13 +7552,14 @@ const DJMixPlaylist = (() => {
     const adapter = buildCrawlerAdapter();
     try {
       log("crawl start", { seeds: cfg.seeds, rounds: cfg.rounds, targetSize: cfg.targetSize, mode: cfg.mode, includeSeeds: cfg.includeSeeds });
-      const result = await DJMixCrawler.crawl(cfg.seeds, adapter, {
+      const search = mode => DJMixCrawler.crawl(cfg.seeds, adapter, {
         rounds: cfg.rounds,
         targetSize: cfg.targetSize,
-        mode: cfg.mode,
+        mode,
         includeSeeds: cfg.includeSeeds,
         onProgress: (p) => DJMixUI.progress(jobKey, `Seed Crawler · Round ${p.round}/${p.totalRounds}`, `${p.phase} (${p.candidates} tracks · ${p.artistsExpanded ?? 0} artists)`),
       });
+      let result = await search(cfg.mode);
       if (!result.tracks.length) {
         log("crawl empty", { stats: result.stats, diag: adapter.getDiagnostics?.() });
         throw Error(cfg.mode === "tight" ? "No verified matches in Tight. Try Balanced or different seeds." : "No tracks found from those seeds");
@@ -7099,7 +7568,17 @@ const DJMixPlaylist = (() => {
       if (!result.stats.discoveries) throw Error("No new matches. Try Balanced or change your seeds.");
       if (result.tracks.length < cfg.targetSize) {
         DJMixUI.clear(jobKey);
-        if (!await DJMixUI.confirm(cfg.name, `Create ${result.tracks.length} of ${cfg.targetSize} requested tracks`, result.tracks.length)) return;
+        const decision = await DJMixUI.confirm(cfg.name, `Create ${result.tracks.length} of ${cfg.targetSize} requested tracks`,
+          result.tracks.length, null, cfg.mode === "tight");
+        if (!decision) return;
+        if (decision === "balanced") {
+          const wider = await search("balanced");
+          DJMixUI.clear(jobKey);
+          const improved = wider.stats.discoveries && wider.tracks.length > result.tracks.length;
+          if (improved) result = wider;
+          const label = improved ? "Balanced" : "Tight · Balanced found no more tracks";
+          if (!await DJMixUI.confirm(cfg.name, `Create ${result.tracks.length} of ${cfg.targetSize} tracks (${label})`, result.tracks.length)) return;
+        }
       }
       let finalTracks = result.tracks;
       let fluidityMsg = "";
@@ -7143,9 +7622,11 @@ const DJMixPlaylist = (() => {
       Platform.History.push(URI.fromString(newUri).toURLPath(true));
       DJMixUI.clear(jobKey);
       const diagnostics = adapter.getDiagnostics();
+      const expansion = result.stats.extraRounds ? " · +" + result.stats.extraRounds + " rounds" : "";
+      const repeats = result.stats.diversityRelaxed ? " · Repeat limits eased" : "";
       const credits = diagnostics.creditsRequested ? ` · Credits ${diagnostics.creditsFound}/${diagnostics.creditsRequested}` : "";
       const audio = Math.round(result.stats.audioCoverage * 100);
-      say(`Created "${cfg.name}" · ${finalTracks.length} tracks · Audio coverage ${audio}%${credits}${fluidityMsg}`);
+      say(`Created "${cfg.name}" · ${finalTracks.length} tracks · Audio coverage ${audio}%${expansion}${repeats}${credits}${fluidityMsg}`);
       log("crawl done", result.stats, adapter.getDiagnostics?.());
       return { newUri, ...result, tracks: finalTracks };
     } catch (e) {
@@ -7276,6 +7757,8 @@ const DJMixPlaylist = (() => {
     ...["Resume if unchanged", "Restore interrupted order"].map((label, i) =>
       new Item(label, ([uri]) => playlists.run(uri, () => playlists.recover(uri, i === 1)),
         ([uri]) => URI.isPlaylistV1OrV2(uri) && playlists.canResume(uri))),
+    new Item("Filter playlist", ([uri]) => playlists.run(uri, () => filterPlaylist(uri)),
+      uris => uris.length === 1 && URI.isPlaylistV1OrV2(uris[0])),
   ], (uris) => uris.length >= 1 && uris.every((u) => !!seedTypeFromUri(u)), false, "dj-mix").register();
   window.DJMix = { run: start, crawl: openCrawler, loadTracks, core: Core, crawler: DJMixCrawler, presets: Core.ARC_PRESETS };
   log("loaded");

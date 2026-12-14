@@ -5,6 +5,7 @@ const core = require("../src/core.js");
 const crawler = require("../src/crawler.js");
 const source = [
   readFileSync("src/transitions.js", "utf8"),
+  readFileSync("src/filter.js", "utf8").split("\nif (typeof module")[0],
   readFileSync("src/ui.js", "utf8"),
   readFileSync("src/crawler-adapter.js", "utf8"),
   readFileSync("src/playlist.js", "utf8"),
@@ -46,6 +47,11 @@ function createClient(n = 4, fetchImpl) {
       const result = contents();
       result.items = c.replica?.(result.items) ?? result.items;
       return { metadata: { ...c.meta, totalLength: c.items.length }, contents: result };
+    },
+    remove(dest, rows) {
+      expect(dest).toBe(uri);
+      c.removed = rows;
+      c.items = c.items.filter(t => !rows.some(row => row.uid === t.uid));
     },
     move(dest, rows, pos) {
       c.moves.push({ dest, rows, pos });
@@ -104,10 +110,10 @@ function createClient(n = 4, fetchImpl) {
     source + "\n" + year + "\nwindow.ui = DJMixUI; return DJMixPlaylist;");
   c.core = { ...core, order: (tracks) => tracks.map((_, i) => i).reverse() };
   c.playlists = load(window, Spicetify, c.core, { ...crawler }, document, fetcher, (fn) => fn(), { log() {}, error() {} });
-  c.crawl = (n = 5) => {
-    window.ui.crawlerModal = async () => ({seeds:[{type:"playlist",uri}], name:"New", autoMix:true, targetSize:5});
-    window.DJMix.crawler.crawl = async () => ({
-      tracks:Array.from({length:n}, (_,i)=>({uri:"spotify:track:"+i})),
+  c.crawl = (n = 5, mode) => {
+    window.ui.crawlerModal = async () => ({seeds:[{type:"playlist",uri}], name:"New", autoMix:true, targetSize:5, mode});
+    window.DJMix.crawler.crawl = async (_, adapter, opts) => ({
+      tracks:Array.from({length:typeof n === "function" ? n(opts.mode) : n}, (_,i)=>({uri:"spotify:track:"+i})),
       stats:{discoveries:n, audioCoverage:1},
     });
     return window.DJMix.crawl();
@@ -641,4 +647,68 @@ test("permanent audio failures are counted once, even alongside transient retrie
   expect(result.tracks[0].bpm).toBe(126);
   expect([...hits.values()].sort()).toEqual([1,1,1,1,1,5]);
   expect(client.notices.some(n=>n.includes("5/6 tracks"))).toBe(true);
+});
+
+function filterPreview(c, existing, confirm = true) {
+  c.items.forEach((row, i) => { row.bpm = [88, 110, null, 88][i]; });
+  c.onDialog = dialog => {
+    const flatten = el => [el, ...el.children.flatMap(flatten)];
+    const nodes = flatten(dialog);
+    const field = nodes.find(el => el.attrs["aria-label"] === "BPM max");
+    field.value = "95";
+    field.oninput();
+    const target = nodes.find(el => el.tag === "select");
+    target.value = existing ? "existing" : "copy";
+    target.onchange();
+    const review = nodes.find(el => el.textContent === "Review");
+    expect(review.disabled).toBe(false);
+    review.onclick();
+    expect(review.textContent).toBe(existing ? "Remove 1" : "Create copy");
+    if (confirm) review.onclick();
+    else dialog.close();
+  };
+  return c.menu.find(el => el.label === "Filter playlist").click([uri]);
+}
+
+test("filter copy accepts a read-only source, retains duplicates and excludes unknown BPM", async () => {
+  const c = createClient();
+  c.meta.canEditItems = false;
+  await filterPreview(c, false);
+  expect(c.copyItems.map(row => row.uri)).toEqual([entry(0).uri, entry(0).uri]);
+  expect(c.items.length).toBe(4);
+  expect(c.opened).toBe(copy);
+});
+
+test("filter preview cancellation sends no writes", async () => {
+  const c = createClient();
+  await filterPreview(c, true, false);
+  expect(c.reads).toBe(1);
+  expect(c.created).toEqual([]);
+  expect(c.notices.some(m => m.includes("DJ Mix: No"))).toBe(false);
+});
+
+test("filter in place preserves metadata and unknown entries, including episodes", async () => {
+  const c = createClient();
+  c.items.push({uid:"episode",type:"episode",uri:"spotify:episode:e"});
+  await filterPreview(c, true);
+  expect(c.removed).toEqual([{uid:"1",uri:entry(1).uri}]);
+  expect(c.items.slice(0,3)).toEqual([0,2,3].map(i => ({...entry(i), bpm:i === 2 ? null : 88})));
+  expect(c.items.at(-1).uid).toBe("episode");
+  expect(c.adds).toEqual([]);
+  expect(c.notices.at(-1)).toContain("Remaining order verified");
+});
+
+test("short Tight results can retry Balanced explicitly, with no writes before final approval", async () => {
+  const c = createClient();
+  const modes = [];
+  c.onDialog = dialog => {
+    const buttons = dialog.children.find(el => el.tag === "footer").children;
+    expect(c.created.length).toBe(0);
+    if (c.prompts === 1) buttons.find(b => b.textContent === "Try Balanced").onclick();
+    else buttons[0].onclick();
+  };
+  await c.crawl(mode => { modes.push(mode); return mode === "tight" ? 3 : 5; }, "tight");
+  expect(modes).toEqual(["tight", "balanced"]);
+  expect(c.prompts).toBe(2);
+  expect(c.created).toEqual([]);
 });

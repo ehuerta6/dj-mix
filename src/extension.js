@@ -550,6 +550,64 @@
 
   const buildCrawlerAdapter = () => DJMixCrawlerAdapter.create({ Spicetify, Core, Crawler: DJMixCrawler, audioFeatures, getToken: token, log });
 
+  // Resolve artist tags only on demand. An untagged collaborator may still match.
+  async function tagGenres(tracks, progress, cancelled) {
+    const adapter = buildCrawlerAdapter();
+    const tags = new Map();
+    const ids = [...new Set(tracks.flatMap(t => t.artistIds)
+      .filter(id => /^spotify:artist:[a-zA-Z0-9]+$/.test(id)))];
+    let cursor = 0;
+    async function worker() {
+      while (cursor < ids.length && !cancelled()) {
+        const id = ids[cursor++];
+        const genres = await adapter.getArtistGenres(id);
+        tags.set(id, genres);
+        progress(tags.size, ids.length);
+      }
+    }
+    await Promise.all([worker(), worker()]);
+    return tracks.map(t => ({
+      ...t,
+      genres: [...new Set(t.artistIds.flatMap(id => tags.get(id) || []))],
+      genresIncomplete: !t.artistIds.length || t.artistIds.length < t.artists.length ||
+        t.artistIds.some(id => !tags.get(id)?.length),
+    }));
+  }
+
+  async function filterPlaylist(uri) {
+    DJMixUI.progress(uri, "Reading playlist", "Checking track metadata…");
+    const snapshot = await playlists.read(uri, true, { allowReadOnly: true });
+    const rows = snapshot.items.filter(t => supported(t) && !t.isLocal && !t.is_local);
+    const tracks = await describe(rows, (n, total) =>
+      DJMixUI.progress(uri, "Analyzing tracks", n + " / " + total));
+    if (!tracks.length) throw Error("No supported tracks to filter");
+    DJMixUI.clear(uri);
+    // Do not interpret a name used for mixer diversity as an artist ID.
+    tracks.forEach((track, i) => {
+      track.artistIds = (rows[i].artists || []).map(a =>
+        a.uri || (/^[a-zA-Z0-9]{22}$/.test(a.id) ? "spotify:artist:" + a.id : null)).filter(Boolean);
+    });
+    const choice = await DJMixUI.filterModal(snapshot, tracks, tagGenres);
+    if (!choice) return;
+    const { rules, classified, existing, name } = choice;
+    const { keep, remove, unknown } = DJMixFilter.evaluate(classified, rules);
+    const unverified = new Set(unknown.map(t => t.uid));
+    const matches = keep.filter(t => !unverified.has(t.uid));
+    if (!matches.length) throw Error("No confirmed matches");
+    if (existing) {
+      if (!snapshot.canEdit || !remove.length) throw Error("No editable selection");
+      DJMixUI.progress(uri, "Filtering playlist", "Verifying entries…");
+      await DJMixFilter.removeVerified(uri, snapshot, remove, playlists, Platform.PlaylistAPI);
+      playlists.forgetOrder(uri);
+      say("Removed " + remove.length + " tracks · Remaining order verified");
+    } else {
+      DJMixUI.progress(uri, "Creating filtered copy", name);
+      const copy = await createPlaylist([uri], name, matches.map(t => t.uri));
+      Platform.History.push(URI.fromString(copy).toURLPath(true));
+      say("Filtered copy verified · " + matches.length + " tracks");
+    }
+  }
+
   async function resolveSeedLabel(uri, type) {
     const adapter = buildCrawlerAdapter();
     try {
@@ -597,13 +655,14 @@
     const adapter = buildCrawlerAdapter();
     try {
       log("crawl start", { seeds: cfg.seeds, rounds: cfg.rounds, targetSize: cfg.targetSize, mode: cfg.mode, includeSeeds: cfg.includeSeeds });
-      const result = await DJMixCrawler.crawl(cfg.seeds, adapter, {
+      const search = mode => DJMixCrawler.crawl(cfg.seeds, adapter, {
         rounds: cfg.rounds,
         targetSize: cfg.targetSize,
-        mode: cfg.mode,
+        mode,
         includeSeeds: cfg.includeSeeds,
         onProgress: (p) => DJMixUI.progress(jobKey, `Seed Crawler · Round ${p.round}/${p.totalRounds}`, `${p.phase} (${p.candidates} tracks · ${p.artistsExpanded ?? 0} artists)`),
       });
+      let result = await search(cfg.mode);
       if (!result.tracks.length) {
         log("crawl empty", { stats: result.stats, diag: adapter.getDiagnostics?.() });
         throw Error(cfg.mode === "tight" ? "No verified matches in Tight. Try Balanced or different seeds." : "No tracks found from those seeds");
@@ -612,7 +671,17 @@
       if (!result.stats.discoveries) throw Error("No new matches. Try Balanced or change your seeds.");
       if (result.tracks.length < cfg.targetSize) {
         DJMixUI.clear(jobKey);
-        if (!await DJMixUI.confirm(cfg.name, `Create ${result.tracks.length} of ${cfg.targetSize} requested tracks`, result.tracks.length)) return;
+        const decision = await DJMixUI.confirm(cfg.name, `Create ${result.tracks.length} of ${cfg.targetSize} requested tracks`,
+          result.tracks.length, null, cfg.mode === "tight");
+        if (!decision) return;
+        if (decision === "balanced") {
+          const wider = await search("balanced");
+          DJMixUI.clear(jobKey);
+          const improved = wider.stats.discoveries && wider.tracks.length > result.tracks.length;
+          if (improved) result = wider;
+          const label = improved ? "Balanced" : "Tight · Balanced found no more tracks";
+          if (!await DJMixUI.confirm(cfg.name, `Create ${result.tracks.length} of ${cfg.targetSize} tracks (${label})`, result.tracks.length)) return;
+        }
       }
       let finalTracks = result.tracks;
       let fluidityMsg = "";
@@ -656,9 +725,11 @@
       Platform.History.push(URI.fromString(newUri).toURLPath(true));
       DJMixUI.clear(jobKey);
       const diagnostics = adapter.getDiagnostics();
+      const expansion = result.stats.extraRounds ? " · +" + result.stats.extraRounds + " rounds" : "";
+      const repeats = result.stats.diversityRelaxed ? " · Repeat limits eased" : "";
       const credits = diagnostics.creditsRequested ? ` · Credits ${diagnostics.creditsFound}/${diagnostics.creditsRequested}` : "";
       const audio = Math.round(result.stats.audioCoverage * 100);
-      say(`Created "${cfg.name}" · ${finalTracks.length} tracks · Audio coverage ${audio}%${credits}${fluidityMsg}`);
+      say(`Created "${cfg.name}" · ${finalTracks.length} tracks · Audio coverage ${audio}%${expansion}${repeats}${credits}${fluidityMsg}`);
       log("crawl done", result.stats, adapter.getDiagnostics?.());
       return { newUri, ...result, tracks: finalTracks };
     } catch (e) {
@@ -789,6 +860,8 @@
     ...["Resume if unchanged", "Restore interrupted order"].map((label, i) =>
       new Item(label, ([uri]) => playlists.run(uri, () => playlists.recover(uri, i === 1)),
         ([uri]) => URI.isPlaylistV1OrV2(uri) && playlists.canResume(uri))),
+    new Item("Filter playlist", ([uri]) => playlists.run(uri, () => filterPlaylist(uri)),
+      uris => uris.length === 1 && URI.isPlaylistV1OrV2(uris[0])),
   ], (uris) => uris.length >= 1 && uris.every((u) => !!seedTypeFromUri(u)), false, "dj-mix").register();
   window.DJMix = { run: start, crawl: openCrawler, loadTracks, core: Core, crawler: DJMixCrawler, presets: Core.ARC_PRESETS };
   log("loaded");

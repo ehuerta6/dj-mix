@@ -112,18 +112,25 @@ The scan requests synchronized lyric timing from Spotify. Lines can miss backing
 
 **For shared playlists**, ask collaborators to pause edits while mixing. DJ Mix checks the order before writing and after each batch. Spotify can still accept a concurrent change between checks. If progress pauses, wait for Spotify to sync and inspect **Custom order**. Open DJ Mix and choose **Resume if unchanged** or **Restore interrupted order**. These actions require confirmation and an exact match to the last confirmed or pending order. If someone edited the list, review it before starting over. Recovery is in memory for up to five interrupted playlists and ends on reload. It cannot recover a session from an older installation.
 
+## Filter a playlist
+
+Right-click a playlist and open **DJ Mix → Filter playlist**. Choose estimated vibes, use **Load artist genres** to fetch genre tags, or set inclusive ranges for BPM, energy (%) and release year. A song can match any selected vibe and any selected artist genre. All active categories must match. The preview separates matches, exclusions and unclassified entries. Artist tags describe artists and may be missing or inaccurate for individual tracks.
+
+- **New playlist** copies confirmed matches in their original order, including duplicates. Spotify records new dates and attribution on the copy. The source stays untouched.
+- **Current playlist** requires edit access. Review the removal list, then confirm. DJ Mix removes only excluded rows by entry ID. Retained rows keep their order, dates and contributors. Episodes, local files and rows missing required data stay in place. Removal affects everyone and **Undo last reorder cannot restore deleted entries**. Spotify may change transitions between new neighbors.
+
 ## Seed Crawler
 
 Right-click a track, artist or playlist and choose **Crawl playlist from this**. Combine sources with **Add to Seed Crawler tray**. With **Include seed tracks** off, the entire supplied playlist is excluded, even though up to 50 representative songs per playlist guide discovery. An incomplete source read stops the crawl.
 
-**Tight** needs at least three audio attributes shared with an individual reference and limits results per artist and album. **Balanced** allows broader discovery. **Deep Cuts** gives more weight to less popular tracks. If the result falls short of the target, you can cancel before creating anything. Copies are checked for exact track order and counts before Auto Mix starts. Spotify may leave a partial copy if a write fails. The extension does not delete it.
+**Tight** needs at least three audio attributes shared with an individual reference and prioritizes variety across artists and albums. **Balanced** allows broader discovery. **Deep Cuts** gives more weight to less popular tracks. When short, the crawler checks more candidates from underrepresented artists, searches up to two extra rounds and then gradually allows more tracks per artist and album. Similarity thresholds remain in effect. If the result still falls short, you can cancel before creating anything. For a partial Tight result, **Try Balanced** reruns the search with broader criteria and asks again before saving. See the [offline results and limitations](docs/audit-2026-12-13/crawler-update.md). Copies are checked for exact track order and counts before Auto Mix starts. Spotify may leave a partial copy if a write fails. The extension does not delete it.
 
 The preview separates energy arc fit from estimated transition quality. It counts pairs with both tempo and key, pairs with both boundary cues, and tracks with vocal and mixability data. Expand **Review by ear** for proposed handoffs and reasons. Suggested transitions do not change playback settings. Spotify and Spicetify internal interfaces may vary across client versions.
 
 ## Develop
 
 - `bun test` runs the DJ algorithm, adversarial edge-case, and mocked playlist test suites including Seed Crawler and adapter regressions. See the [offline evaluation notes](docs/audit-2026-12-13/review.md).
-- `bun build.ts` (or `node build.ts`) bundles `src/` (`core.js`, `ui.js`, `playlist.js`, `extension.js`, `year-column.js`) into `dj-mix.js`.
+- `bun build.ts` (or `node build.ts`) bundles `src/` into `dj-mix.js`.
 - Marketplace loads extensions through jsDelivr, which caches `@main` for up to 12 hours: after a push run `bun run purge`.
 - Full mathematical details of the scoring and optimizer: [docs/how-it-works.md](docs/how-it-works.md).
 
