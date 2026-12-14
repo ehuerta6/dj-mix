@@ -754,3 +754,33 @@ test("exact metrical matches in either direction beat approximate double-time", 
     }
   }
 });
+
+test("transition advice fits both cue windows in bars and flags uncertain handoffs", () => {
+  const a = {title:"A (Extended Mix)", durationMs:300000, bpm:120, timeSignature:4,
+    danceability:.92,energy:.75,instrumentalness:.95,cam:C.parseCamelot("8A")};
+  const advise = (left,right) => C.suggestSpotifyTransition({...a,...left},{...a,...right});
+  expect(advise({cueFadeOut:288},{cueFadeIn:12})).toMatchObject({bars:4,manual:true});
+  expect(advise({cueFadeOut:284},{cueFadeIn:32}).bars).toBe(8);
+  expect(advise({}, {cueFadeIn:3})).toMatchObject({bars:0,beatmatch:false,manual:true});
+  expect(advise({timeSignature:3},{timeSignature:3,cueFadeIn:12}).bars).toBe(8);
+  expect(advise({}, {bpm:60})).toMatchObject({manual:true,beatmatch:false});
+  expect(advise({}, {mixable:false})).toMatchObject({bars:0,beatmatch:false});
+  for (const cam of [null,C.parseCamelot("3A")]) {
+    expect(advise({}, {cam})).toMatchObject({manual:true,bars:2});
+  }
+});
+
+test("manual cuts do not erase measured vocal risk from the estimate", () => {
+  const track = {bpm:120,timeSignature:4,cam:C.parseCamelot("8A"),durationMs:300000,
+    energy:.75,danceability:.92,vocalActivity:1};
+  expect(C.suggestSpotifyTransition(track,track).manual).toBe(true);
+  for(const n of [2,8]) {
+    const list = Array.from({length:10},(_,i)=>({...track,title:String(i),cueFadeIn:n,cueFadeOut:300-n}));
+    const order = list.map((_,i)=>i);
+    const report = C.check(list,order);
+    expect(report.coverage).toMatchObject({pairs:9,measuredPairs:9,cuePairs:9});
+    expect(report.vocalClashes).toBe(9);
+    expect(report.fluidityScore).toBeLessThan(100);
+    expect(C.analyzeTransitions(list,order).every(c=>c.manual)).toBe(true);
+  }
+});

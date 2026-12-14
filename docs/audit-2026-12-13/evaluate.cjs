@@ -42,7 +42,7 @@ function metrics(list, truth, known) {
     newArtistShare: round(unknown/Math.max(1,top.length)), duplicates: top.length-seen.size, blocked};
 }
 
-async function evaluate({seeds,heldOut,artists,albums = {}, listeningTracks}) {
+async function evaluate({seeds,heldOut,artists,albums = {}, listeningTracks, smartOrder}) {
   const truth = new Set(heldOut), exclude = new Set(seeds.map(t=>t.uri));
   assert(truth.size && seeds.length && !seeds.some(t=>truth.has(t.uri)), "Overlapping or empty split");
   const known = new Set(seeds.flatMap(t=>t.artistIds));
@@ -70,8 +70,14 @@ async function evaluate({seeds,heldOut,artists,albums = {}, listeningTracks}) {
   console.table(scores);
   if (listeningTracks?.length >= 3) {
     const ids = listeningTracks.map((_,i)=>i);
+    const dna = Core.analyzePlaylist(listeningTracks);
     const orders = {original:ids, tempo:ids.slice().sort((a,b)=>listeningTracks[a].bpm-listeningTracks[b].bpm),
-      auto:await Core.order(listeningTracks)};
+      auto:await Core.order(listeningTracks, {preset:"auto",dna,groupByVibe:dna.effectiveVibes>=2 || dna.mixProfile==="open_format"})};
+    if (smartOrder != null) {
+      assert(Array.isArray(smartOrder) && smartOrder.every(Number.isInteger), "Expected zero-based Smart Reorder indices");
+      assert.deepEqual(smartOrder.slice().sort((a,b)=>a-b),ids,"Smart Reorder must preserve every original occurrence");
+      orders.smartReorder = smartOrder;
+    }
     const names = Object.keys(orders);
     const {randomInt} = require("node:crypto");
     for (let i=names.length-1;i>0;i--) { const j=randomInt(i+1); [names[i],names[j]]=[names[j],names[i]]; }

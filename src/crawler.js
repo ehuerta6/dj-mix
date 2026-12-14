@@ -771,7 +771,7 @@ const DJMixCrawler = (() => {
           groupDist.set(tr.uri, 1.0);
           graph.recordCollab(tr.artistIds, identities(tr));
           (tr.artistIds || []).forEach((aId, idx) => {
-            seedArtistIds.add(aId);
+            if (idx === 0) seedArtistIds.add(aId);
             graph.ensureNode(aId, "artist", { uri: aId }, 0);
             graph.addEdge(tr.uri, aId, idx === 0 ? 1.0 : 0.75, idx === 0 ? "primary_artist" : "featured_artist", true);
           });
@@ -1171,8 +1171,9 @@ const DJMixCrawler = (() => {
             });
 
           const maxAlb = seedArtistIds.has(aUri) ? modeCfg.maxAlbumsPerArtist + 1 : modeCfg.maxAlbumsPerArtist;
-          for (const alb of ownAlbums.slice(0, maxAlb)) {
-            albumsToScan.push({ alb, sourceArtist: aUri, priority: seedArtistIds.has(aUri) ? 2 : 1 });
+          const uniqueAlbums = [...new Map(ownAlbums.map(album => [album.uri, album])).values()];
+          for (const [rank, alb] of uniqueAlbums.slice(0, maxAlb).entries()) {
+            albumsToScan.push({ alb, rank, priority: seedArtistIds.has(aUri) ? 2 : 1 });
           }
 
           // AppearsOn (ONLY non-compilation, non-Various-Artists albums, strictly for seed artists in Round 1)
@@ -1182,8 +1183,8 @@ const DJMixCrawler = (() => {
               .filter((alb) => !(alb.artistIds || []).includes(VARIOUS_ARTISTS_ID))
               .filter((alb) => seedIsHoliday || !HOLIDAY_ALBUM_RE.test(alb.name || ""))
               .slice(0, 3);
-            for (const alb of appears) {
-              albumsToScan.push({ alb, sourceArtist: aUri, priority: 1.5, isAppearsOn: true });
+            for (const [rank, alb] of appears.entries()) {
+              albumsToScan.push({ alb, rank, priority: 1.5, isAppearsOn: true });
             }
           }
         }
@@ -1191,7 +1192,8 @@ const DJMixCrawler = (() => {
 
       // Scan selected studio albums for deep cuts, album siblings, labels, and true collaborators
       if (adapter.getAlbumTracks && albumsToScan.length) {
-        albumsToScan.sort((a, b) => b.priority - a.priority);
+        // Within a priority tier, try one release per artist before second picks.
+        albumsToScan.sort((a, b) => b.priority - a.priority || a.rank - b.rank);
         const maxAlbumsThisRound = r === 1 ? 10 : r === 2 ? 8 : 5;
         let scannedAlb = 0;
         for (const item of albumsToScan) {
@@ -1199,10 +1201,10 @@ const DJMixCrawler = (() => {
           const albUri = item.alb.uri;
           if (expandedAlbums.has(albUri)) continue;
           expandedAlbums.add(albUri);
+          scannedAlb++; // Empty and unavailable releases also consume request budget.
 
           const res = await adapter.getAlbumTracks(albUri);
           if (!res?.tracks?.length || String(res.type || "").toLowerCase() === "compilation") continue;
-          scannedAlb++;
 
           graph.ensureNode(albUri, "album", { uri: albUri, name: res.name || item.alb.name || "", label: res.label || item.alb.label || null }, r);
 
@@ -1306,15 +1308,17 @@ const DJMixCrawler = (() => {
     // Cluster fit rejects outliers. Within the cluster, also reward proximity
     // to an actual reference so popularity debiasing cannot dominate near ties.
     const references = seedTracks.map(extractVibeVector);
-    function relevance(c, gate) {
-      const normGraph = clamp(Math.pow(c.debiased / maxDeb, 0.55), 0.03, 1);
-      const vec = extractVibeVector(c.track);
+    function nearestReference(vec) {
       let nearest = Infinity;
       for (const ref of references) {
         if (vec.vals.slice(0, -1).filter((v,i) => fin(v) && fin(ref.vals[i])).length < 3) continue;
         const d2 = weightedDistSq(vec, ref);
         if (d2 != null) nearest = Math.min(nearest, d2);
       }
+      return nearest;
+    }
+    function relevance(c, gate, nearest) {
+      const normGraph = clamp(Math.pow(c.debiased / maxDeb, 0.55), 0.03, 1);
       const local = fin(nearest) ? Math.exp(-nearest / 2) : gate;
       return Math.pow(normGraph, 1 - omega) * Math.pow(gate, omega) * (1 - omega + omega * local);
     }
@@ -1323,23 +1327,20 @@ const DJMixCrawler = (() => {
       ? seedTracks.slice(0, Math.max(1, Math.min(seedTracks.length, Math.floor(targetSize * 0.20))))
       : [];
     let discoveryPool = enrichPool.filter(c => {
-      let model = vibeModel;
+      const nearest = nearestReference(extractVibeVector(c.track));
+      const gate = vibeGate(c.track, vibeModel, modeCfg.sigmaVibe);
+      // Use the same scale as vibeGate, but compare to an actual reference.
+      // A centroid between distant styles can describe neither seed.
+      const best = Math.exp(-nearest / (2 * PRIOR_WEIGHTS.length * modeCfg.sigmaVibe ** 2));
       if (mode === "tight") {
-        const vals = extractVibeVector(c.track).vals.slice(0, -1);
-        const clusters = vibeModel.clusters.filter(cluster =>
-          vals.filter((v, i) => fin(v) && fin(cluster.mean.vals[i])).length >= 3);
-        if (!clusters.length) return false;
-        model = { ...vibeModel, clusters };
+        if (best < modeCfg.vibeMin) return false;
+      } else if (fin(nearest) && Math.max(best, gate) < modeCfg.vibeMin) {
+        return false;
       }
-      c.vibeGate = vibeGate(c.track, model, modeCfg.sigmaVibe);
-      if (mode === "tight" && c.vibeGate < modeCfg.vibeMin) return false;
-      c.rel = relevance(c, c.vibeGate);
+      c.vibeGate = mode === "tight" ? best : gate;
+      c.rel = relevance(c, c.vibeGate, nearest);
       return true;
     });
-    if (mode !== "tight" && vibeModel.hasFeatures) {
-      const compatible = discoveryPool.filter(c => audioDimensions(c.track) < 3 || c.vibeGate >= modeCfg.vibeMin);
-      if (compatible.length >= Math.min(targetSize, 10)) discoveryPool = compatible;
-    }
 
     // 2) Scene-anchor vetting in tight mode (or when plenty of verified scene tracks exist)
     if (expandedArtists.size >= 2) {
@@ -1374,7 +1375,8 @@ const DJMixCrawler = (() => {
         graphArtists: [...graph.nodes.values()].filter((n) => n.type === "artist").length,
         selectedCount: tracks.length,
         targetSize,
-        audioCoverage: enrichPool.length ? enrichPool.filter(c => audioDimensions(c.track) >= 3).length / enrichPool.length : 0,
+        audioCoverage: tracks.length ? tracks.filter(t => audioDimensions(t) >= 3).length / tracks.length : 0,
+        candidateAudioCoverage: enrichPool.length ? enrichPool.filter(c => audioDimensions(c.track) >= 3).length / enrichPool.length : 0,
         discoveries: picked.length,
         seedMeanPop: Math.round(seedMeanPop),
         betaAdapt: Number(betaAdapt.toFixed(2)),

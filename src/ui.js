@@ -25,6 +25,11 @@ dialog.djm-confirm{margin:auto;padding:22px;width:min(496px,calc(100vw - 28px));
 .djm-confirm .djm-dna-vibes{color:#e6e6e6;margin-top:5px}
 .djm-confirm .djm-dna-flags{color:#f5c56b;margin-top:3px;font-size:11px}
 .djm-confirm .djm-status{display:block;margin-top:8px;font-size:12px;line-height:1.4;color:#bbb}
+.djm-confirm details{margin-top:10px;font-size:13px;color:#ddd}
+.djm-confirm summary{cursor:pointer;color:#7ff5ab;padding:4px 0}
+.djm-confirm .djm-review{max-height:175px;overflow:auto;overscroll-behavior:contain}
+.djm-confirm .djm-review div{padding:7px 0;border-top:1px solid #ffffff20;overflow-wrap:anywhere}
+.djm-confirm .djm-review small{display:block;color:#c5c5c5;margin-top:3px}
 .djm-confirm button:disabled{opacity:.5;cursor:wait}
 .djm-confirm ol{padding:4px 14px;margin:12px 0 0;background:#191919;border-radius:10px;list-style:none}
 .djm-confirm li{display:flex;align-items:center;gap:12px;padding:10px 0;font-size:14px;line-height:1.4}
@@ -121,8 +126,8 @@ dialog.djm-confirm{margin:auto;padding:22px;width:min(496px,calc(100vw - 28px));
     const metrics = [
       ["Energy arc fit", r => r.arcFit == null ? "—" : r.arcFit + "/100"],
       ["Transition estimate", (r) => r.fluidityScore != null ? r.fluidityScore + "/100" : "—"],
-      ["Compatible keys", (r) => r.keyPairs ? pct(1 - r.off / r.keyPairs) : "—"],
-      ["Tempo jumps > 6%", (r) => r.bpmPairs ? r.badBpmJumps + " / " + r.bpmPairs : "—"],
+      ["Basic Camelot matches", (r) => r.keyPairs ? pct(r.basicPairs / r.keyPairs) : "—"],
+      ["Tempo jumps > 6% (folded)", (r) => r.bpmPairs ? r.badBpmJumps + " / " + r.bpmPairs : "—"],
       ["Avg. energy change", (r) => r.meanEnergyStep == null ? "—" : pct(r.meanEnergyStep)],
       ["Artist repeats", (r) => r.artistPairs ? String(r.artistPingPongs) : "—"],
     ];
@@ -137,15 +142,38 @@ dialog.djm-confirm{margin:auto;padding:22px;width:min(496px,calc(100vw - 28px));
     return table;
   }
 
+  function cueText(cue) {
+    const style = cue.preset === "Slam" ? "Quick cut" : cue.preset === "Smooth Crossfade" ? "Short fade" : cue.preset;
+    return cue.bars ? style + " · " + cue.bars + " bars" : "Cut without overlap";
+  }
+
+  function manualReview(cues) {
+    const details = element("details");
+    details.append(element("summary", "Review by ear · " + cues.length + (cues.length === 1 ? " transition" : " transitions")));
+    const rows = element("div", "", "djm-review");
+    rows.setAttribute("tabindex", "0");
+    details.append(rows);
+    details.ontoggle = () => {
+      if (!details.open || rows.children.length) return;
+      for (const cue of cues) {
+        const row = element("div", "#" + cue.index + " " + cue.from + " → " + cue.to);
+        row.append(element("small", cueText(cue) + " · " + cue.reason));
+        rows.append(row);
+      }
+    };
+    return details;
+  }
+
   function opening(tracks, cues = []) {
     const list = element("ol");
     list.setAttribute("aria-label", "First tracks in the mix");
     tracks.forEach((track, i) => {
       const row = element("li"), info = element("span");
-      const cue = i > 0 ? cues[i - 1] : null;
-      const sub = (track.artists || []).join(", ") + (cue ? ` · Mix: ${cue.preset} ${cue.bars}b` : "");
+      const position = track.position ?? i + 1;
+      const cue = i > 0 ? cues.find(c => c.index === position - 1) : null;
+      const sub = (track.artists || []).join(", ") + (cue ? ` · ${cueText(cue)}` : "");
       info.append(element("strong", track.title || "Untitled"), element("small", sub));
-      row.append(element("i", String(i + 1)), info);
+      row.append(element("i", String(position)), info);
       if (track.bpm) row.append(element("i", Math.round(track.bpm) + " BPM"));
       if (track.cam) row.append(element("b", DJMixCore.camStr(track.cam)));
       list.append(row);
@@ -161,6 +189,8 @@ dialog.djm-confirm{margin:auto;padding:22px;width:min(496px,calc(100vw - 28px));
     dialog.append(brand, element("h2", action + "?"),
       element("div", `${name} · ${count} ${review ? "tracks" : "items"}`, "djm-name"));
 
+    dialog.append(element("p", action.startsWith("Create ") ? "Your original playlist stays unchanged." :
+      "This changes the order for everyone. Avoid edits until the update finishes."));
     const actions = element("footer");
     const label = review ? (review.existing ? "Apply mix" : "Create copy") :
       action.startsWith("Create ") ? "Create playlist" : action.startsWith("Restore ") ? "Restore order" : action;
@@ -209,13 +239,12 @@ dialog.djm-confirm{margin:auto;padding:22px;width:min(496px,calc(100vw - 28px));
         const card = dnaCard(review.dna, current.preset);
         const nodes = [comparison(current.before || review.before, current.report), opening(current.opening, current.cues)];
         if (card) nodes.unshift(card);
+        const manual = (current.cues || []).filter(c => c.manual);
+        if (manual.length) nodes.push(manualReview(manual));
         preview.replaceChildren(...nodes);
-        const manual = (current.cues || []).filter((c) => c.manual);
-        const hint = manual.length
-          ? ` Spotify Mix tip: ${manual.length} transition${manual.length === 1 ? "" : "s"} best tuned manually (e.g. #${manual[0].index}→#${manual[0].index + 1}: ${manual[0].preset} ${manual[0].bars}b).`
-          : " Suggestions only. Spotify controls playback.";
         const c = current.report.coverage;
-        status.textContent = (c ? `Data (${c.total} tracks) · BPM ${c.tempo} · Key ${c.key} · Cues ${c.cues} · Vocals ${c.vocal} · Mixability ${c.mixability}.` : "") + hint;
+        status.textContent = (c ? `Tempo + key on ${c.measuredPairs}/${c.pairs} transitions · Both cues on ${c.cuePairs}/${c.pairs}. Vocals ${c.vocal}/${c.total} · Mixability ${c.mixability}/${c.total}. ` : "") +
+          "Estimates for music only. Spotify controls playback.";
       }
       render();
       const recalc = async () => {
@@ -244,8 +273,6 @@ dialog.djm-confirm{margin:auto;padding:22px;width:min(496px,calc(100vw - 28px));
       vibeBox.onchange = recalc;
       dialog.append(field, vibeField, preview, status);
     }
-    dialog.append(element("p", action.startsWith("Create ") ? "Your original playlist stays unchanged." :
-      "This changes the order for everyone. Avoid edits until the update finishes."));
     cancel.onclick = () => dialog.close();
     accept.onclick = () => { if (!accept.disabled) dialog.close("apply"); };
     actions.append(cancel, accept);

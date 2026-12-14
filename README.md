@@ -19,11 +19,11 @@ A [Spicetify](https://spicetify.app) extension that reorders a playlist the way 
 
 ## Why
 
-Sorting by key walks once around the wheel. Sorting by BPM gives you a flat line. A real DJ set balances rhythm, vibe, harmony, and narrative flow in the right priority order: **Tempo → Vibe/Timbre → Key → Energy Arc**.
+DJ Mix prioritizes tempo and harmony, then weighs groove, vocals, energy and artist variety according to the playlist profile. It recommends an order and flags transitions to check by ear. Spotify controls playback.
 
 | Rule | What DJ Mix does |
 | :--- | :--- |
-| **Tempo & meter first** | Uses relative pitch `%` with groove-aware `0.5×`/`2×` half-time/double-time matching, tighter deadbands for live drummers, a steep cliff above `6%`, and hard `time_signature` protection (`3/4` vs `4/4`) |
+| **Tempo & meter first** | Uses relative pitch `%` with groove-aware `0.5×`/`2×` half-time/double-time matching, tighter deadbands for live drummers, a steep cliff above `6%`, and a penalty for `time_signature` changes (`3/4` vs `4/4`) |
 | **Fluid Outro → Intro blends** | Uses Spotify `CUEPOINTS`, duration, and `Extended Mix` vs `Radio Edit` structure to avoid overlapping two singers (key-agnostic vocal clash), brickwalled wall-of-sound mud, and quantized-vs-live-drummer drift |
 | **Vibe & timbre continuity** | Blends `acousticness`, `danceability`, `valence`, `instrumentalness`, `liveness`, `loudness` (avoids `>2.8 dB` shocks), and release era; quarantines unmixable spoken tracks at the end |
 | **Directional Camelot mixing** | Same key, `±1` (energy-direction aware), relative `A↔B`, asymmetric diagonals, `+2` energy boost, parallel `±3` mood shifts, and `+7` semitone boosts—without sacrificing beatmatch for noisy keys |
@@ -37,7 +37,7 @@ Sorting by key walks once around the wheel. Sorting by BPM gives you a flat line
 flowchart LR
     A[Playlist menu: DJ Mix] --> B[Spotify Mix data: Key, BPM, Mixability, Vocals]
     A --> E[Cached Spotify audio features: Energy, Danceability, Valence, Acousticness, Loudness, Meter]
-    B --> C[Pocket clustering + HAM-2 + Multi-operator SA & 2-opt/Or-opt polish]
+    B --> C[Tempo and groove grouping + local search]
     E --> C
     C --> D[Create mixed copy]
     C --> F[Confirm and reorder existing entries]
@@ -110,13 +110,13 @@ Both mix modes need at least three Spotify tracks. Missing audio features are al
 
 Right-click a track, artist or playlist and choose **Crawl playlist from this**. Combine sources with **Add to Seed Crawler tray**. With **Include seed tracks** off, the entire supplied playlist is excluded, even though up to 50 representative songs per playlist guide discovery. An incomplete source read stops the crawl.
 
-**Tight** needs at least three shared audio attributes and limits results per artist and album. **Balanced** allows broader discovery. **Deep Cuts** gives more weight to less popular tracks. If the result falls short of the target, you can cancel before creating anything. Copies are checked for exact track order and counts before Auto Mix starts. Spotify may leave a partial copy if a write fails. The extension does not delete it.
+**Tight** needs at least three audio attributes shared with an individual reference and limits results per artist and album. **Balanced** allows broader discovery. **Deep Cuts** gives more weight to less popular tracks. If the result falls short of the target, you can cancel before creating anything. Copies are checked for exact track order and counts before Auto Mix starts. Spotify may leave a partial copy if a write fails. The extension does not delete it.
 
-The preview reports energy arc fit separately from estimated transition quality. It shows the number of tracks with tempo, key, cue, vocal and mixability data. Suggested transitions do not change playback settings. Spotify and Spicetify internal interfaces may vary across client versions.
+The preview separates energy arc fit from estimated transition quality. It counts pairs with both tempo and key, pairs with both boundary cues, and tracks with vocal and mixability data. Expand **Review by ear** for proposed handoffs and reasons. Suggested transitions do not change playback settings. Spotify and Spicetify internal interfaces may vary across client versions.
 
 ## Develop
 
-- `bun test` runs the DJ algorithm, adversarial edge-case, and mocked playlist test suites including Seed Crawler and adapter regressions. See the [offline evaluation notes](docs/audit-2026-12-13/follow-up.md).
+- `bun test` runs the DJ algorithm, adversarial edge-case, and mocked playlist test suites including Seed Crawler and adapter regressions. See the [offline evaluation notes](docs/audit-2026-12-13/review.md).
 - `bun build.ts` (or `node build.ts`) bundles `src/` (`core.js`, `ui.js`, `playlist.js`, `extension.js`, `year-column.js`) into `dj-mix.js`.
 - Marketplace loads extensions through jsDelivr, which caches `@main` for up to 12 hours: after a push run `bun run purge`.
 - Full mathematical details of the scoring and optimizer: [docs/how-it-works.md](docs/how-it-works.md).

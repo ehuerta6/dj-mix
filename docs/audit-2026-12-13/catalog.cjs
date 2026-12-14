@@ -1,4 +1,4 @@
-// Usage: node catalog.cjs path/to/spotify_songs.csv [development|validation]
+// Usage: node catalog.cjs path/to/spotify_songs.csv [development|validation|reserve] [delayed]
 // Source and limitations in follow-up.md. Only the evaluator sees playlist membership.
 const {execFileSync} = require("node:child_process");
 const {createHash} = require("node:crypto");
@@ -6,7 +6,8 @@ const assert = require("node:assert/strict");
 const G = require("../../src/crawler.js");
 const C = require("../../src/core.js");
 const split = process.argv[3] || "development";
-assert(["development","validation"].includes(split));
+const delayed = process.argv[4] === "delayed";
+assert(["development","validation","reserve"].includes(split));
 const rows = JSON.parse(execFileSync("python3", ["-c", `
 import csv,json,sys
 with open(sys.argv[1], encoding="utf-8-sig",newline="") as f:
@@ -91,6 +92,14 @@ async function run(id) {
   const seeds = shuffled.slice(0,10), held = new Set(shuffled.slice(10).map(t=>t.uri));
   const excluded = new Set(seeds.map(t=>t.uri));
   const refs = seeds.map(vec);
+  const knownArtists = new Set(seeds.map(t=>t.artistIds[0]));
+  const novel = t => !knownArtists.has(t.artistIds[0]);
+  function visible(t) {
+    if (!delayed) return t;
+    const copy = {...t};
+    for (const field of [...fields,"cam","keySource","bpm"]) delete copy[field];
+    return copy;
+  }
   function score(label,tracks) {
     const top = tracks.slice(0,20);
     assert.equal(new Set(top.map(t=>t.uri)).size,top.length);
@@ -104,22 +113,31 @@ async function run(id) {
     const seen = new Map();
     function observe(ts) { for(const t of ts) if(!excluded.has(t.uri)) seen.set(t.uri,t); }
     const adapter = {
-      getArtistGraph:async uri=>{const g=graph(uri);observe(g.topTracks.slice(0,mode==="deep"?10:8));return g;},
-      getAlbumTracks:async uri=>{const tracks=albums.get(uri); observe(tracks);return {uri,tracks};},
+      getArtistGraph:async uri=>{const g=graph(uri);observe(g.topTracks.slice(0,mode==="deep"?10:8));return {...g,topTracks:g.topTracks.map(visible)};},
+      getAlbumTracks:async uri=>{const tracks=albums.get(uri); observe(tracks);return {uri,tracks:tracks.map(visible)};},
+      enrichAudioFeatures: async ids=>Object.fromEntries(ids.map(id=>{
+        const t=byId.get("spotify:track:"+id);
+        return [id,Object.fromEntries([...fields,"cam","keySource","bpm"].map(k=>[k,t[k]]))];
+      })),
     };
-    const res = await G.crawl([{type:"playlist",tracks:seeds}],adapter,{mode,includeSeeds:false,rounds:3,targetSize:20});
+    const res = await G.crawl([{type:"playlist",tracks:seeds.map(visible)}],adapter,{mode,includeSeeds:false,rounds:3,targetSize:20});
     score(mode,res.tracks);
     const pool = [...seen.values()];
     score(mode+"-popular",pool.sort(byPop));
     const dist = new Map(pool.map(t=>[t.uri,Math.min(...refs.map(v=>distance(vec(t),v)))]));
     score(mode+"-audio",pool.sort((a,b)=>dist.get(a.uri)-dist.get(b.uri)));
+    const eligible = res.tracks.filter(novel);
+    const matched = pool.filter(novel).slice(0,eligible.length);
+    const hits = ts=>ts.filter(t=>held.has(t.uri)).length;
+    record(mode+"-novel",{slots:eligible.length,hits:hits(eligible),audioHits:hits(matched)});
   }
 }
 (async()=>{
   for(const ids of groups.values()) {
     ids.sort((a,b)=>hash(a).localeCompare(hash(b)));
-    for(const id of ids.slice(split==="development"?0:6,split==="development"?6:18)) await run(id);
+    const sample = split==="reserve" ? ids.slice(18) : split==="development" ? ids.slice(0,6) : ids.slice(6,18);
+    for(const id of sample) await run(id);
   }
-  for (const row of Object.values(reports)) for(const k of Object.keys(row)) if(k!=="n") row[k]=+(row[k]/row.n).toFixed(4);
-  console.log(JSON.stringify({split,tracks:byId.size,genres:[...groups.keys()],reports},null,2));
+  for (const [label,row] of Object.entries(reports)) if (!label.endsWith("-novel")) for(const k of Object.keys(row)) if(k!=="n") row[k]=+(row[k]/row.n).toFixed(4);
+  console.log(JSON.stringify({split,delayed,tracks:byId.size,genres:[...groups.keys()],reports},null,2));
 })().catch(e=>{console.error(e);process.exitCode=1;});

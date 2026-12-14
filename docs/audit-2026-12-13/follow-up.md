@@ -1,5 +1,7 @@
 # Comprobación posterior a la auditoría
 
+> Resultados históricos del commit `1ca7e7a`. Para reproducir esta página utiliza esa revisión. Consulta la [segunda revisión y sus 226 listas](review.md).
+
 Desde la raíz del proyecto se puede repetir la comprobación sin cuenta, cambios en Spotify ni datos privados.
 
 ```sh

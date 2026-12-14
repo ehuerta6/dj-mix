@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Scale proposed overlaps to both cue windows. Flag uncertain handoffs in the review panel, skip episode gaps and retain vocal risk for unapplied cuts.
+- Rotate release searches across artists, keep Tight close to individual references and avoid backfilling extreme mismatches based on pool size.
+- Report selected audio coverage and [evaluate discovery by new artists](docs/audit-2026-12-13/review.md).
+
 - Verify timed-out moves by reading back the expected entries without replaying the move.
 - Restore low pitch costs for exact compatible double-time matches. Keep unknown mixability unset.
 - Spread discovery across long seed playlists, request v2 playlist attributes with fallback, exclude unresolved seed URIs and protect every source playlist when creating results.

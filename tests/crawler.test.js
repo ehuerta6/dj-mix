@@ -230,6 +230,60 @@ test("playlist seed reads v2 keys and retries on clients without extensions", as
   }
 });
 
+test("Balanced and Deep reject measured extremes on both sides of the old ten-song cutoff", async () => {
+  for (const mode of ["balanced","deep"]) for (const n of [0,9,10,11]) {
+    const near = Array.from({length:n},(_,i)=>ref("near"+i));
+    const far = Array.from({length:10},(_,i)=>({...ref("far"+i), bpm:90,energy:.05,danceability:.1,
+      acousticness:.95,valence:.01,instrumentalness:0,speechiness:.5}));
+    const result = await discover([...near,...far],undefined,{mode,targetSize:20});
+    expect(result.tracks.every(t=>t.title.includes("near"))).toBe(true);
+    if (n) expect(result.tracks.length).toBeGreaterThan(0);
+  }
+});
+
+test("Tight can follow either of two distant seeds without admitting their midpoint", async () => {
+  const start = {...ref("A"),danceability:.9, energy:.9, valence:.9, acousticness:.01, speechiness:.02, instrumentalness:.99};
+  const end = {...ref("B"),danceability:.1,energy:.1,valence:.1,acousticness:.99,speechiness:.9,instrumentalness:.01};
+  const middle = {...ref("middle"),danceability:.5,energy:.5,valence:.5,acousticness:.5,speechiness:.46,instrumentalness:.5};
+  for (const tracks of [[start,end],[end,start,start,end]]) {
+    const out = await discover([{...start,uri:ref("x").uri,title:"Match A"},{...end,uri:ref("y").uri,title:"Match B"},middle],
+      [{type:"playlist",tracks}]);
+    expect(out.tracks.map(t=>t.title).sort()).toEqual(["Match A","Match B"]);
+  }
+});
+
+test("release scans cover distinct artists and count empty responses against the budget", async () => {
+  for (const mode of ["deep","balanced","tight"]) {
+    const scans=[];
+    const tracks=Array.from({length:12},(_,i)=>({...ref(i),artistIds:["spotify:artist:"+i]}));
+    await Crawler.crawl([{type:"playlist",tracks}],{
+      getArtistGraph:async uri=>({albums:Array.from({length:6},(_,i)=>({uri:uri+"-"+i}))}),
+      getAlbumTracks:async uri=>{scans.push(uri.split("-")[0]);return {tracks:[]};},
+    },{rounds:1,mode});
+    expect(scans.length).toBe(10);
+    expect(new Set(scans).size).toBe(10);
+  }
+});
+
+test("audio coverage reports selected tracks separately from candidates", async () => {
+  const out=await discover([ref("full"),{...ref("empty"),energy:null,danceability:null,acousticness:null,
+    valence:null,speechiness:null,instrumentalness:null}]);
+  expect(out.stats.audioCoverage).toBe(1);
+  expect(out.stats.candidateAudioCoverage).toBe(.5);
+});
+
+test("Tight retains an exact minority match even when ten references share the other style", async () => {
+  const style=(id,x)=>({...ref(id),bpm:125,year:2021,energy:x,danceability:x,valence:x,
+    acousticness:1-x,instrumentalness:1-x,speechiness:.1});
+  for (const n of [1,2,4,10]) {
+    const tracks=[...Array.from({length:n},(_,i)=>style(i,.95)),style("minority",.05)];
+    const result=await discover([style("first",.95),style("second",.95),style("other",.05)],
+      [{type:"playlist",tracks}],{mode:"tight",targetSize:10});
+    expect(result.tracks.map(t=>t.energy).sort()).toEqual([.05,.95]);
+    expect(result.stats.avgVibeGate).toBe(1);
+  }
+});
+
 test("429 blocks new sessions and Web API fallback for the full Retry-After", async () => {
   let requests=0, fallback=0;
   const make = () => Adapter.create({Crawler, Core, Spicetify:{Platform:{},

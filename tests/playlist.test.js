@@ -120,7 +120,8 @@ test("non-owner mix & undo preserve duplicates, contributors, dates, and episode
   const c = createClient();
   c.items.splice(1, 0, { uid: "ep", type: "episode", uri: "spotify:episode:x" });
   const before = structuredClone(c.items);
-  await c.click(0);
+  const mix = await c.click(0);
+  expect(mix.cues.map(cue=>cue.index)).toEqual([3,4]);
   expect(c.items).toEqual([before[4], before[1], before[3], before[2], before[0]]);
   expect(c.menu[2].visible([uri])).toBe(true);
   await c.click(2);

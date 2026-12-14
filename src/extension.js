@@ -471,11 +471,17 @@
       });
     }
 
+    // In-place mixes leave episodes and local files in their existing slots.
+    const slots = existing ? meta.items.flatMap((item, i) => supported(item) ? [i + 1] : []) : null;
     async function calculate(preset, groupByVibe = defaultGroupByVibe) {
       const order = await Core.order(tracks, { ...opts, preset, groupByVibe, dna });
       validateOrder(tracks, order);
-      const cues = Core.analyzeTransitions ? Core.analyzeTransitions(tracks, order) : [];
-      return { preset, groupByVibe, order, before: preset === "auto" ? before : Core.check(tracks, tracks.map((_, i) => i), { dna, preset }), report: Core.check(tracks, order, { dna, preset }), opening: order.slice(0, 3).map((i) => tracks[i]), cues };
+      const cues = Core.analyzeTransitions(tracks, order).flatMap(cue => {
+        const i = cue.index;
+        if (slots && slots[i] !== slots[i - 1] + 1) return [];
+        return [{ ...cue, index: slots ? slots[i - 1] : i }];
+      });
+      return { preset, groupByVibe, order, before: preset === "auto" ? before : Core.check(tracks, tracks.map((_, i) => i), { dna, preset }), report: Core.check(tracks, order, { dna, preset }), opening: order.slice(0, 3).map((i, j) => ({...tracks[i], position: slots?.[j] ?? j + 1})), cues };
     }
 
     DJMixUI.progress(uri, "Finding the best order", `${meta.name} · ${tracks.length} tracks`);

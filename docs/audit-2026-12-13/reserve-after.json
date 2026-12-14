@@ -1,0 +1,120 @@
+{
+  "split": "reserve",
+  "delayed": true,
+  "tracks": 28351,
+  "genres": [
+    "pop",
+    "rap",
+    "rock",
+    "latin",
+    "r&b",
+    "edm"
+  ],
+  "reports": {
+    "original": {
+      "n": 226,
+      "jumps": 70.1206,
+      "folded": 66.3792,
+      "energy": 15.2855,
+      "repeats": 10.5538,
+      "clashes": 79.6193
+    },
+    "tempo": {
+      "n": 226,
+      "jumps": 2.9713,
+      "folded": 2.9662,
+      "energy": 15.1338,
+      "repeats": 4.5475,
+      "clashes": 79.294
+    },
+    "auto": {
+      "n": 226,
+      "jumps": 8.1575,
+      "folded": 4.1586,
+      "energy": 14.5247,
+      "repeats": 1.6824,
+      "clashes": 35.1528
+    },
+    "balanced": {
+      "n": 226,
+      "precision": 0.1841,
+      "ndcg": 0.2472,
+      "artists": 16.8584,
+      "fill": 1
+    },
+    "balanced-popular": {
+      "n": 226,
+      "precision": 0.0633,
+      "ndcg": 0.0612,
+      "artists": 8.0354,
+      "fill": 1
+    },
+    "balanced-audio": {
+      "n": 226,
+      "precision": 0.0927,
+      "ndcg": 0.0893,
+      "artists": 12.4204,
+      "fill": 1
+    },
+    "balanced-novel": {
+      "n": 226,
+      "slots": 2459,
+      "hits": 113,
+      "audioHits": 90
+    },
+    "tight": {
+      "n": 226,
+      "precision": 0.202,
+      "ndcg": 0.2605,
+      "artists": 14.0973,
+      "fill": 0.985
+    },
+    "tight-popular": {
+      "n": 226,
+      "precision": 0.0639,
+      "ndcg": 0.062,
+      "artists": 7.9558,
+      "fill": 1
+    },
+    "tight-audio": {
+      "n": 226,
+      "precision": 0.096,
+      "ndcg": 0.0919,
+      "artists": 12.1814,
+      "fill": 1
+    },
+    "tight-novel": {
+      "n": 226,
+      "slots": 1963,
+      "hits": 106,
+      "audioHits": 74
+    },
+    "deep": {
+      "n": 226,
+      "precision": 0.1611,
+      "ndcg": 0.2228,
+      "artists": 18.1858,
+      "fill": 1
+    },
+    "deep-popular": {
+      "n": 226,
+      "precision": 0.0637,
+      "ndcg": 0.0614,
+      "artists": 7.8761,
+      "fill": 1
+    },
+    "deep-audio": {
+      "n": 226,
+      "precision": 0.0887,
+      "ndcg": 0.0855,
+      "artists": 12.1858,
+      "fill": 1
+    },
+    "deep-novel": {
+      "n": 226,
+      "slots": 2797,
+      "hits": 119,
+      "audioHits": 99
+    }
+  }
+}

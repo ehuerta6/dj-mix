@@ -308,8 +308,7 @@ const DJMixCore = (() => {
     const signed = mult === 1 ? Math.log(b.bpm / a.bpm) : 0;
     const deadband = minQ < 0.48 ? 0.007 : 0.015;
 
-    // Calibrated to Spotify Mix's pitch-lock engine: sweet spot <=3%, audible 3-6%,
-    // strained 6-10% (artifacts around ~6.7%), and fallback-to-fade cliff above 10%.
+    // Heuristic pitch adjustment bands, not published Spotify thresholds.
     let curve;
     if (pct <= deadband) {
       curve = 0.05 * (pct / deadband);
@@ -368,8 +367,7 @@ const DJMixCore = (() => {
     return 3.0 * (pA * pB) * keyMult;
   }
 
-  // Phrasing boundary penalty: penalizes cold-outro -> cold-intro transitions where Spotify Mix Auto
-  // is forced to overlap Track A's ending chorus/vocals directly onto Track B's immediate entry.
+  // Short tails and intros may leave little room before the next vocal.
   function phrasingCost(a, b) {
     const hasDurA = num(a.durationMs) && a.durationMs > 0;
     const hasDurB = num(b.durationMs) && b.durationMs > 0;
@@ -380,11 +378,16 @@ const DJMixCore = (() => {
     const deficitA = ramp(0.48 - oA, 0, 0.43);
     const deficitB = ramp(0.48 - iB, 0, 0.43);
     let cost = 1.35 * deficitA * deficitB;
-    // Actual Spotify cuepoint timing alignment: penalize double-short abrupt cuts & extreme tail/intro mismatch
+    // Cue markers are approximate. Give a small preference to room for
+    // four whole bars on each side, with no assumptions about downbeats.
     if (hasDurA && num(a.cueFadeOut) && a.cueFadeOut >= 0 && num(b.cueFadeIn) && b.cueFadeIn >= 0) {
       const tailA = Math.max(0, a.durationMs / 1000 - a.cueFadeOut);
       const inB = b.cueFadeIn;
       const minRun = Math.min(tailA, inB);
+      if (validBpm(a.bpm) && validBpm(b.bpm)) {
+        const room = Math.min(estimatedBars(a, tailA), estimatedBars(b, inB));
+        cost += 0.35 * ramp(4 - room, 0, 4);
+      }
       if (tailA < 5 && inB < 5) {
         cost += 0.45 * ramp(5 - tailA, 0, 4) * ramp(5 - inB, 0, 4);
       } else if (minRun < 3.5 && Math.abs(tailA - inB) > 10) {
@@ -450,9 +453,7 @@ const DJMixCore = (() => {
     return cost;
   }
 
-  // Hierarchy grounded in real DJ & Spotify Mix physics:
-  // Tempo (BPM) & Harmonic Key (Camelot) strictly lead; heuristic vocal/phrasing/mud/vibe act as tie-breakers
-  // so estimated metadata never forces a real tempo jump or dissonant key clash.
+  // Profile-specific preferences. Tempo and harmony get the largest weights.
   const PROFILE_WEIGHTS = {
     club_blend:     { bpm: 2.35, key: 2.05, vocal: 0.40, phrase: 0.30, mud: 0.35, rhythm: 0.60, vibe: 0.32 },
     groove_cut:     { bpm: 2.40, key: 1.75, vocal: 0.48, phrase: 0.35, mud: 0.38, rhythm: 0.55, vibe: 0.35 },
@@ -478,7 +479,7 @@ const DJMixCore = (() => {
     return tv + switchStep;
   }
 
-  // Directed transition scorer calibrated for Spotify Mix's automatic overlap engine.
+  // Directed transition scorer for playlist order, independent of playback.
   // Includes anti-deflation (speeding up while energy drops) and open-format mini-set lane cohesion.
   function transitionCost(a, b, eDelta = 0, w = PROFILE_WEIGHTS.balanced) {
     const safeDelta = num(eDelta) ? eDelta : 0;
@@ -2731,9 +2732,37 @@ const DJMixCore = (() => {
 
   // --- 10. Diagnostics & Dual-Calibrated Fluidity Metrics ---
 
-  // Recommends the best native Spotify Mix preset, bar length, and beatmatch flag for a transition.
-  // Heuristic suggestions only. Spotify controls the actual playback transitions.
+  // Fade markers suggest room for overlap, not downbeats or detected phrases.
+  // Convert each side at its own tempo. Assume 4 beats per bar when unspecified.
+  function estimatedBars(t, seconds) {
+    if (!validBpm(t.bpm) || !num(seconds)) return Infinity;
+    const beats = Number.isInteger(t.timeSignature) && t.timeSignature > 0 ? t.timeSignature : 4;
+    return Math.max(0, seconds) * t.bpm / (60 * beats);
+  }
+
   function suggestSpotifyTransition(a, b) {
+    const cut = reason => ({ preset: "Cut", bars: 0, beatmatch: false, manual: true, reason });
+    if (a.mixable === false || b.mixable === false || a.speechiness > 0.66 || b.speechiness > 0.66)
+      return cut("speech or unmixable track");
+    const advice = transitionStyle(a, b);
+    const tail = num(a.cueFadeOut) && a.cueFadeOut >= 0 && a.durationMs > 0
+      ? a.durationMs / 1000 - a.cueFadeOut : null;
+    const intro = num(b.cueFadeIn) && b.cueFadeIn >= 0 ? b.cueFadeIn : null;
+    const room = Math.min(estimatedBars(a, tail), estimatedBars(b, intro));
+    if (room < 2) return cut("short cue window");
+    if (advice.bars >= 8 && (tail == null || intro == null)) {
+      advice.manual = true;
+      advice.reason = "verify intro and outro by ear";
+    }
+    if (room < advice.bars) {
+      advice.bars = [8, 4, 2].find(n => n <= room);
+      advice.manual = true;
+      advice.reason = "short cue window";
+    }
+    return advice;
+  }
+
+  function transitionStyle(a, b) {
     if (!validBpm(a.bpm) || !validBpm(b.bpm))
       return { preset: "Fade", bars: 2, beatmatch: false, manual: true, reason: "tempo unavailable" };
     const fa = grooveFamily(a), fb = grooveFamily(b);
@@ -2754,14 +2783,19 @@ const DJMixCore = (() => {
     if (meterClash || (pct != null && pct > 0.10)) {
       return { preset: "Smooth Crossfade", bars: 2, beatmatch: false, manual: true, reason: meterClash ? "meter change" : "tempo >10%" };
     }
+    if (bpmDiffPct(a.bpm, b.bpm).mult !== 1)
+      return { preset: "Fade", bars: 2, beatmatch: false, manual: true, reason: "check half/double-time pulse" };
     if (fa === "live_organic" || fb === "live_organic" || rC >= 1.2) {
       return { preset: "Smooth Crossfade", bars: 2, beatmatch: false, manual: true, reason: "live drums / grid drift" };
     }
     const maxSp = Math.max(num(a.speechiness) ? a.speechiness : 0, num(b.speechiness) ? b.speechiness : 0);
     const rapCut = (fa === "urban_rhythmic" || fb === "urban_rhythmic") && maxSp >= 0.26;
-    if (rapCut || vClash >= 2.4 || (offWheel(a.cam, b.cam) && vClash >= 0.8)) {
+    if (rapCut || vClash >= 1.8 || (offWheel(a.cam, b.cam) && vClash >= 0.8)) {
       return { preset: "Slam", bars: 2, beatmatch: pct == null || pct <= 0.08, manual: true, reason: "avoid vocal clash" };
     }
+    if (!a.cam || !b.cam || keyCost(a.cam, b.cam) > 0.14)
+      return { preset: "Fade", bars: 2, beatmatch: pct <= 0.04, manual: true,
+        reason: !a.cam || !b.cam ? "key unavailable" : "check harmony by ear" };
     const minRunway = Math.min(outroRunway(a), introRunway(b));
     if ((pct == null || pct <= 0.04) && !offWheel(a.cam, b.cam) && vClash < 0.6 && mud < 0.45 && minRunway >= 0.62) {
       return {
@@ -2793,12 +2827,13 @@ const DJMixCore = (() => {
   // Overlap fraction alpha in [0.18, 1.0] for the planned transition type (short cuts overlap far less than long blends).
   function overlapAlpha(advice) {
     if (!advice) return 0.65;
+    if (advice.bars === 0) return 0;
     if (advice.preset === "Slam") return 0.18;
     if (advice.preset === "Smooth Crossfade") return 0.22;
     if (advice.preset === "Melt") return 0.35;
     if (advice.preset === "Fade") return advice.bars <= 4 ? 0.50 : 0.70;
     if (advice.preset === "Rise" || advice.preset === "Wave") return 0.78;
-    return 1.0; // Blend 8-16b
+    return advice.bars <= 4 ? 0.5 : 1.0; // Blend
   }
 
   function analyzeTransitions(tracks, o) {
@@ -2831,11 +2866,11 @@ const DJMixCore = (() => {
     const cStep = Math.abs(eDelta) > 0.22 ? 1.2 * (Math.abs(eDelta) - 0.22) : 0;
 
     const advice = suggestSpotifyTransition(a, b);
-    const alpha = overlapAlpha(advice);
+    // Suggested cuts are not applied by this extension. Do not erase
+    // overlap risk just because we can recommend a manual workaround.
+    const alpha = Math.max(0.5, overlapAlpha(advice));
 
-    // Audible BPM friction calibrated to Spotify Mix's pitch-lock engine:
-    // <=2.5% is imperceptible (0), 2.5-4% is inside pitch-lock sweet spot (<=0.16),
-    // 4-6% is mildly audible, >6% strains pitch-lock, >10% falls back to fade.
+    // Estimate the stress of a tempo change independently of Spotify playback.
     // Half/double-time bridges carry moderate perceptual friction (0.55 compat / 1.45 incompat)
     // separate from the optimizer's stricter halfPenalty so 1-2 pocket bridges don't crater scores.
     let fBpm = 0.15;
@@ -2889,7 +2924,9 @@ const DJMixCore = (() => {
     const fVibe = vibeScale * Math.max(0, cVibe - 0.85);
     const fVocal = knownKeyC >= 1.0
       ? alpha * 0.35 * vClash
-      : alpha * 0.08 * Math.max(0, vClash - 1.80);
+      : alpha * (num(a.vocalActivity) && num(b.vocalActivity)
+          ? 0.32 * Math.max(0, vClash - 1.4)
+          : 0.08 * Math.max(0, vClash - 1.8));
     const fBoundary = knownKeyC >= 1.0
       ? alpha * 0.22 * Math.max(0, mud + cPhrase - 0.70)
       : alpha * 0.06 * Math.max(0, mud + cPhrase - 1.40);
@@ -2901,6 +2938,7 @@ const DJMixCore = (() => {
   }
 
   function check(tracks, o, opts = {}) {
+    let basicPairs = 0, measuredPairs = 0, cuePairs = 0;
     let off = 0, keyPairs = 0, twins = 0, badBpmJumps = 0, artistPingPongs = 0, artistPairs = 0;
     let vocalClashes = 0, muddyTransitions = 0, driftClashes = 0;
     let bpmPctSum = 0, bpmPctCount = 0, maxBpmDiffPct = 0;
@@ -2920,7 +2958,10 @@ const DJMixCore = (() => {
       if (a.cam && b.cam) {
         keyPairs++;
         if (offWheel(a.cam, b.cam)) off++;
+        if (keyCost(a.cam, b.cam) <= 0.14) basicPairs++;
+        if (validBpm(a.bpm) && validBpm(b.bpm)) measuredPairs++;
       }
+      if (num(a.cueFadeOut) && a.durationMs > 0 && num(b.cueFadeIn)) cuePairs++;
       if (baseTitle(a) && baseTitle(a) === baseTitle(b)) twins++;
 
       const { pct } = bpmDiffPct(a.bpm, b.bpm);
@@ -3017,6 +3058,7 @@ const DJMixCore = (() => {
     const arcFit = errors.length >= 3 && new Set(ranks.filter(num)).size > 1
       ? Math.round(100 * (1 - errors.reduce((a,b) => a + b, 0) / errors.length)) : null;
     const coverage = {
+      pairs: Math.max(0, o.length - 1), measuredPairs, cuePairs,
       total: tracks.length,
       tempo: tracks.filter(t => validBpm(t.bpm)).length,
       key: tracks.filter(t => t.cam).length,
@@ -3026,7 +3068,7 @@ const DJMixCore = (() => {
     };
     return {
       off,
-      keyPairs,
+      basicPairs, keyPairs,
       twins,
       complete,
       bpmPairs: bpmPctCount,
