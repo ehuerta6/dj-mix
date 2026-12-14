@@ -104,11 +104,19 @@ Power users can also choose an explicit energy arc preset (`"auto"`, `"journey"`
 
 Both mix modes need at least three Spotify tracks. Missing audio features are allowed (with a warning if `>30%` fail to load). In-place mixing keeps other identifiable entries in their original slots in the finished order. If Spotify returns incomplete contents or entries without unique IDs, DJ Mix refuses to reorder.
 
-**For shared playlists**, ask collaborators to pause edits while mixing. DJ Mix checks the order before writing and after each batch. Spotify can still accept a concurrent change between checks. If a move fails or verification stops, inspect Custom order before retrying. A partial mix has no automatic rollback or undo.
+**For shared playlists**, ask collaborators to pause edits while mixing. DJ Mix checks the order before writing and after each batch. Spotify can still accept a concurrent change between checks. If progress pauses, wait for Spotify to sync and inspect **Custom order**. Open DJ Mix and choose **Resume if unchanged** or **Restore interrupted order**. These actions require confirmation and an exact match to the last confirmed or pending order. If someone edited the list, review it before starting over. Recovery is in memory for up to five interrupted playlists and ends on reload. It cannot recover a session from an older installation.
+
+## Seed Crawler
+
+Right-click a track, artist or playlist and choose **Crawl playlist from this**. Combine sources with **Add to Seed Crawler tray**. With **Include seed tracks** off, the entire supplied playlist is excluded, even though up to 50 representative songs per playlist guide discovery. An incomplete source read stops the crawl.
+
+**Tight** needs at least three shared audio attributes and limits results per artist and album. **Balanced** allows broader discovery. **Deep Cuts** gives more weight to less popular tracks. If the result falls short of the target, you can cancel before creating anything. Copies are checked for exact track order and counts before Auto Mix starts. Spotify may leave a partial copy if a write fails. The extension does not delete it.
+
+The preview reports energy arc fit separately from estimated transition quality. It shows the number of tracks with tempo, key, cue, vocal and mixability data. Suggested transitions do not change playback settings. Spotify and Spicetify internal interfaces may vary across client versions.
 
 ## Develop
 
-- `bun test` runs the DJ algorithm, adversarial edge-case, and mocked playlist test suites (`tests/core.test.js` and `tests/playlist.test.js`).
+- `bun test` runs the DJ algorithm, adversarial edge-case, and mocked playlist test suites including Seed Crawler and adapter regressions. See the [offline evaluation notes](docs/audit-2026-12-13/follow-up.md).
 - `bun build.ts` (or `node build.ts`) bundles `src/` (`core.js`, `ui.js`, `playlist.js`, `extension.js`, `year-column.js`) into `dj-mix.js`.
 - Marketplace loads extensions through jsDelivr, which caches `@main` for up to 12 hours: after a push run `bun run purge`.
 - Full mathematical details of the scoring and optimizer: [docs/how-it-works.md](docs/how-it-works.md).

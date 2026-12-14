@@ -1,0 +1,101 @@
+{
+  "split": "validation",
+  "tracks": 28351,
+  "genres": [
+    "pop",
+    "rap",
+    "rock",
+    "latin",
+    "r&b",
+    "edm"
+  ],
+  "reports": {
+    "original": {
+      "n": 72,
+      "jumps": 68.7524,
+      "folded": 65.1227,
+      "energy": 14.9645,
+      "repeats": 10.9297,
+      "clashes": 80.3435
+    },
+    "tempo": {
+      "n": 72,
+      "jumps": 3.2306,
+      "folded": 3.2306,
+      "energy": 15.0045,
+      "repeats": 4.6842,
+      "clashes": 80.9031
+    },
+    "auto": {
+      "n": 72,
+      "jumps": 8.7414,
+      "folded": 4.4406,
+      "energy": 14.3712,
+      "repeats": 1.511,
+      "clashes": 34.803
+    },
+    "balanced": {
+      "n": 72,
+      "precision": 0.1632,
+      "ndcg": 0.2273,
+      "artists": 16.3333,
+      "fill": 1
+    },
+    "balanced-popular": {
+      "n": 72,
+      "precision": 0.0333,
+      "ndcg": 0.0296,
+      "artists": 7.6111,
+      "fill": 1
+    },
+    "balanced-audio": {
+      "n": 72,
+      "precision": 0.1056,
+      "ndcg": 0.1107,
+      "artists": 12.0556,
+      "fill": 1
+    },
+    "tight": {
+      "n": 72,
+      "precision": 0.1688,
+      "ndcg": 0.2317,
+      "artists": 13.9722,
+      "fill": 0.9792
+    },
+    "tight-popular": {
+      "n": 72,
+      "precision": 0.0347,
+      "ndcg": 0.0315,
+      "artists": 7.5417,
+      "fill": 1
+    },
+    "tight-audio": {
+      "n": 72,
+      "precision": 0.1062,
+      "ndcg": 0.1106,
+      "artists": 11.8056,
+      "fill": 1
+    },
+    "deep": {
+      "n": 72,
+      "precision": 0.1486,
+      "ndcg": 0.2121,
+      "artists": 17.5278,
+      "fill": 1
+    },
+    "deep-popular": {
+      "n": 72,
+      "precision": 0.0326,
+      "ndcg": 0.0291,
+      "artists": 7.4444,
+      "fill": 1
+    },
+    "deep-audio": {
+      "n": 72,
+      "precision": 0.1062,
+      "ndcg": 0.11,
+      "artists": 11.8194,
+      "fill": 1
+    }
+  }
+}

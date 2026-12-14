@@ -20,7 +20,10 @@ const DJMixCore = (() => {
   }
 
   const parseCamelot = (s) => {
-    const m = /^(\d{1,2})([AB])$/.exec(s || "");
+    const raw = typeof s === "string"
+      ? s
+      : (s && typeof s === "object" ? (s.value ?? s.camelotKey ?? s.key ?? "") : "");
+    const m = /^(\d{1,2})([AB])$/.exec(String(raw).trim().toUpperCase());
     return m && +m[1] >= 1 && +m[1] <= 12 ? { n: +m[1], l: m[2] } : null;
   };
 
@@ -164,9 +167,35 @@ const DJMixCore = (() => {
     return clip(0.48 * dance + 0.27 * (1 - ac) + 0.15 * (1 - live) + 0.10 * modern, 0.05, 1.0);
   }
 
+  // Reggaeton / Latin double-BPM clamp: detects 176-204 BPM tracks with dembow/latin groove signature
+  // and maps them to their felt 88-102 BPM pulse without halving 144-175 BPM trap/pop.
+  function effectiveBpm(t) {
+    if (!validBpm(t.bpm)) return null;
+    if (t.bpm >= 176 && t.bpm <= 204) {
+      const dance = num(t.danceability) ? clip(t.danceability, 0, 1) : 0;
+      const val = num(t.valence) ? clip(t.valence, 0, 1) : 0;
+      const ac = num(t.acousticness) ? clip(t.acousticness, 0, 1) : 0.2;
+      const inst = num(t.instrumentalness) ? clip(t.instrumentalness, 0, 1) : 0.2;
+      const sp = num(t.speechiness) ? clip(t.speechiness, 0, 1) : 0.1;
+      if (dance >= 0.70 && val >= 0.50 && ac < 0.35 && inst < 0.12 && sp < 0.26) {
+        return t.bpm * 0.5;
+      }
+    }
+    return t.bpm;
+  }
+
+  // Open-format macro tempo lane: 0 = Slow (<112), 1 = House/Mid (112-136), 2 = Heavy/Fast (>136).
+  function tempoLane(t) {
+    const bpm = effectiveBpm(t);
+    if (bpm == null) return -1;
+    if (bpm < 112) return 0;
+    if (bpm <= 136) return 1;
+    return 2;
+  }
+
   // Coarse rhythmic/groove family to stop dembow vs 4-on-the-floor vs live-rock flamming.
   function grooveFamily(t) {
-    const bpm = validBpm(t.bpm) ? t.bpm : null;
+    const bpm = effectiveBpm(t);
     const ac = num(t.acousticness) ? clip(t.acousticness, 0, 1) : 0.15;
     const dance = num(t.danceability) ? clip(t.danceability, 0, 1) : 0.6;
     const sp = num(t.speechiness) ? clip(t.speechiness, 0, 1) : 0.06;
@@ -203,7 +232,8 @@ const DJMixCore = (() => {
         const spA = num(a.speechiness) ? clip(a.speechiness, 0, 1) : 0.08;
         const spB = num(b.speechiness) ? clip(b.speechiness, 0, 1) : 0.08;
         const spDiff = Math.abs(spA - spB);
-        const bpmGap = (validBpm(a.bpm) && validBpm(b.bpm)) ? Math.abs(a.bpm - b.bpm) : 0;
+        const eA = effectiveBpm(a), eB = effectiveBpm(b);
+        const bpmGap = (eA != null && eB != null) ? Math.abs(eA - eB) : 0;
         familyPenalty = 0.12 + 0.43 * Math.max(ramp(spDiff, 0.08, 0.16), ramp(bpmGap, 6, 14));
       } else if (fa === "live_organic" || fb === "live_organic") {
         familyPenalty = 1.45;
@@ -217,8 +247,9 @@ const DJMixCore = (() => {
       const minQ = Math.min(qa, qb);
       const maxQ = Math.max(qa, qb);
       const gap = maxQ - minQ;
+      // Penalize mixing a quantized grid into a live-drummer track, not two acoustic/live tracks together
       const mismatch = ramp(maxQ, 0.66, 0.78) * ramp(0.58 - minQ, 0, 0.12) * ramp(gap, 0.18, 0.28);
-      driftPenalty = Math.max(1.15 * gap * mismatch, 0.45 * ramp(0.45 - minQ, 0, 0.45));
+      driftPenalty = 1.15 * gap * mismatch;
     }
 
     return familyPenalty + driftPenalty;
@@ -257,8 +288,8 @@ const DJMixCore = (() => {
     if (num(a.timeSignature) && a.timeSignature > 0 && num(b.timeSignature) && b.timeSignature > 0 && a.timeSignature !== b.timeSignature) {
       meter = 2.5;
     }
-    // Triangle inequality: max known cost is <= 6.0 + 1.45 + 0.12 + 2.5 = 10.07 <= 2 * 5.1.
-    if (!validBpm(a.bpm) || !validBpm(b.bpm)) return 5.1 + meter;
+    // Triangle inequality: max known cost is <= 6.0 + 3.60 + 0.45 + 2.5 = 12.55 <= 2 * 6.3.
+    if (!validBpm(a.bpm) || !validBpm(b.bpm)) return 6.3 + meter;
 
     const { pct, mult } = bpmDiffPct(a.bpm, b.bpm);
     const fa = grooveFamily(a), fb = grooveFamily(b);
@@ -271,31 +302,34 @@ const DJMixCore = (() => {
         (fa === "club_quantized" && fb === "bass_fast") || (fa === "bass_fast" && fb === "club_quantized") ||
         (((fa === "pop_club" && fb === "bass_fast") || (fa === "bass_fast" && fb === "pop_club")) && minQ >= 0.60) ||
         (((fa === "urban_rhythmic" && fb === "pop_club") || (fa === "pop_club" && fb === "urban_rhythmic")) && minQ >= 0.55);
-      // Half/double-time in Spotify Mix misaligns bar phrasing unless both tracks share compatible quantized grooves
-      halfPenalty = compatHalf ? 0.25 : 1.45;
+      // A precise 2:1 match needs little pitch adjustment. Retain the
+      // separate preference for nearby raw tempos in densely populated sets.
+      halfPenalty = compatHalf ? 0.25 + 2.15 * ramp(pct, 0.003, 0.025) : 3.60;
     }
 
     const signed = mult === 1 ? Math.log(b.bpm / a.bpm) : 0;
-    const dragPenalty = signed < -0.02 ? 0.12 * ramp(-signed, 0.02, 0.04) : 0;
     const deadband = minQ < 0.48 ? 0.007 : 0.015;
 
     // Calibrated to Spotify Mix's pitch-lock engine: sweet spot <=3%, audible 3-6%,
-    // strained 6-10%, and fallback-to-fade cliff above 10%.
+    // strained 6-10% (artifacts around ~6.7%), and fallback-to-fade cliff above 10%.
     let curve;
     if (pct <= deadband) {
-      curve = 0;
+      curve = 0.05 * (pct / deadband);
     } else if (pct <= 0.04) {
       const u = (pct - deadband) / (0.04 - deadband);
-      curve = 0.14 * u + 0.34 * u * u;
+      curve = 0.05 + 0.16 * u + 0.35 * u * u;
     } else if (pct <= 0.06) {
       const u = (pct - 0.04) / 0.02;
-      curve = 0.48 + 0.56 * (0.4 * u + 0.6 * u * u);
+      curve = 0.56 + 0.72 * (0.4 * u + 0.6 * u * u);
     } else if (pct <= 0.10) {
       const u = (pct - 0.06) / 0.04;
-      curve = 1.04 + 2.66 * (0.35 * u + 0.65 * u * u);
+      curve = 1.28 + 2.57 * (0.35 * u + 0.65 * u * u);
     } else {
-      curve = Math.min(6.0, 3.70 + 16.0 * (pct - 0.10));
+      curve = Math.min(6.0, 3.85 + 16.0 * (pct - 0.10));
     }
+
+    // Ishizaki et al. (ISMIR 2009) asymmetric tempo discomfort: slowing down hurts ~30% more than speeding up.
+    const dragPenalty = signed < -0.006 ? Math.min(0.45, (0.08 + curve * 0.28) * ramp(-signed, 0.006, 0.05)) : 0;
 
     // Beatless/ambient tracks do not rely on a strict beatgrid
     if (fa === "beatless" || fb === "beatless") {
@@ -347,7 +381,19 @@ const DJMixCore = (() => {
     const oA = outroRunway(a), iB = introRunway(b);
     const deficitA = ramp(0.48 - oA, 0, 0.43);
     const deficitB = ramp(0.48 - iB, 0, 0.43);
-    return 0.85 * deficitA * deficitB;
+    let cost = 1.35 * deficitA * deficitB;
+    // Actual Spotify cuepoint timing alignment: penalize double-short abrupt cuts & extreme tail/intro mismatch
+    if (hasDurA && num(a.cueFadeOut) && a.cueFadeOut >= 0 && num(b.cueFadeIn) && b.cueFadeIn >= 0) {
+      const tailA = Math.max(0, a.durationMs / 1000 - a.cueFadeOut);
+      const inB = b.cueFadeIn;
+      const minRun = Math.min(tailA, inB);
+      if (tailA < 5 && inB < 5) {
+        cost += 0.45 * ramp(5 - tailA, 0, 4) * ramp(5 - inB, 0, 4);
+      } else if (minRun < 3.5 && Math.abs(tailA - inB) > 10) {
+        cost += 0.28 * ramp(Math.abs(tailA - inB), 10, 20);
+      }
+    }
+    return cost;
   }
 
   function boundaryDensity(t, side) {
@@ -406,19 +452,36 @@ const DJMixCore = (() => {
     return cost;
   }
 
-  // Hierarchy grounded in DJ & Spotify Mix mechanics:
-  // Tempo (BPM) & Harmonic Key & Vocal/Phrasing safety lead; Vibe continuity supports without breaking key/vocals.
+  // Hierarchy grounded in real DJ & Spotify Mix physics:
+  // Tempo (BPM) & Harmonic Key (Camelot) strictly lead; heuristic vocal/phrasing/mud/vibe act as tie-breakers
+  // so estimated metadata never forces a real tempo jump or dissonant key clash.
   const PROFILE_WEIGHTS = {
-    club_blend:     { bpm: 1.55, key: 1.55, vocal: 1.25, phrase: 1.05, mud: 1.00, rhythm: 1.00, vibe: 0.45 },
-    groove_cut:     { bpm: 1.60, key: 1.15, vocal: 1.45, phrase: 1.15, mud: 1.05, rhythm: 0.95, vibe: 0.50 },
-    chill_acoustic: { bpm: 1.05, key: 1.30, vocal: 1.15, phrase: 0.90, mud: 1.00, rhythm: 0.90, vibe: 0.85 },
-    open_format:    { bpm: 1.65, key: 1.25, vocal: 1.30, phrase: 1.05, mud: 0.95, rhythm: 0.95, vibe: 0.55 },
-    pop_vocal:      { bpm: 1.50, key: 1.45, vocal: 1.50, phrase: 1.15, mud: 1.05, rhythm: 0.95, vibe: 0.50 },
-    balanced:       { bpm: 1.55, key: 1.35, vocal: 1.30, phrase: 1.00, mud: 1.00, rhythm: 0.95, vibe: 0.55 },
+    club_blend:     { bpm: 2.35, key: 2.05, vocal: 0.40, phrase: 0.30, mud: 0.35, rhythm: 0.60, vibe: 0.32 },
+    groove_cut:     { bpm: 2.40, key: 1.75, vocal: 0.48, phrase: 0.35, mud: 0.38, rhythm: 0.55, vibe: 0.35 },
+    chill_acoustic: { bpm: 1.75, key: 1.80, vocal: 0.35, phrase: 0.25, mud: 0.30, rhythm: 0.55, vibe: 0.60 },
+    open_format:    { bpm: 2.45, key: 1.85, vocal: 0.42, phrase: 0.30, mud: 0.32, rhythm: 0.55, vibe: 0.38 },
+    pop_vocal:      { bpm: 2.30, key: 1.95, vocal: 0.48, phrase: 0.35, mud: 0.35, rhythm: 0.55, vibe: 0.35 },
+    balanced:       { bpm: 2.35, key: 1.90, vocal: 0.42, phrase: 0.30, mud: 0.35, rhythm: 0.55, vibe: 0.38 },
   };
 
+  // Total-Variation distance between probabilistic vibe distributions (0 = identical vibe, ~1.25 = hard chapter switch)
+  function vibeClusterCost(va, vb) {
+    if (!va?.probs || !vb?.probs) return 0;
+    let l1 = 0;
+    let maxA = 0, maxB = 0;
+    for (let c = 0; c < va.probs.length; c++) {
+      const pa = va.probs[c], pb = vb.probs[c];
+      l1 += Math.abs(pa - pb);
+      if (pa > maxA) maxA = pa;
+      if (pb > maxB) maxB = pb;
+    }
+    const tv = 0.5 * l1;
+    const switchStep = (va.top !== vb.top && maxA >= 0.42 && maxB >= 0.42) ? 0.25 : 0;
+    return tv + switchStep;
+  }
+
   // Directed transition scorer calibrated for Spotify Mix's automatic overlap engine.
-  // No artificial "handoff" ceiling: every vocal clash, key clash, and cold-boundary overlap pays full cost.
+  // Includes anti-deflation (speeding up while energy drops) and open-format mini-set lane cohesion.
   function transitionCost(a, b, eDelta = 0, w = PROFILE_WEIGHTS.balanced) {
     const safeDelta = num(eDelta) ? eDelta : 0;
     const cBpm = bpmCost(a, b);
@@ -432,7 +495,23 @@ const DJMixCore = (() => {
     const cStep = Math.abs(safeDelta) > 0.14 ? 1.8 * (Math.abs(safeDelta) - 0.14) : 0;
     const wPhrase = w.phrase ?? 1.0;
 
-    return w.bpm * cBpm + w.key * cKey + w.vocal * cVocal + wPhrase * cPhrase + w.mud * cMud + w.rhythm * cRhythm + w.vibe * cVibe + cStep;
+    // Anti-deflation & mini-set tempo-lane cohesion (independent of key so null-key invariant holds).
+    let cFlow = 0;
+    if (validBpm(a.bpm) && validBpm(b.bpm)) {
+      const { pct, mult } = bpmDiffPct(a.bpm, b.bpm);
+      if (mult === 1) {
+        const signed = Math.log(b.bpm / a.bpm);
+        if (signed > 0.035 && safeDelta < -0.12) {
+          cFlow += 1.1 * ramp(signed, 0.035, 0.09) * ramp(-safeDelta, 0.12, 0.30);
+        }
+        if (w === PROFILE_WEIGHTS.open_format && pct > 0.06) {
+          const la = tempoLane(a), lb = tempoLane(b);
+          if (la >= 0 && lb >= 0 && la !== lb) cFlow += 0.22;
+        }
+      }
+    }
+
+    return w.bpm * cBpm + w.key * cKey + w.vocal * cVocal + wPhrase * cPhrase + w.mud * cMud + w.rhythm * cRhythm + w.vibe * cVibe + cStep + cFlow;
   }
 
   // --- 6. Composite Dancefloor Energy & Adaptive Set Arcs ---
@@ -454,9 +533,13 @@ const DJMixCore = (() => {
     const scored = tracks.map((t, i) => [dancefloorEnergy(t), i]);
     const valid = scored.filter(([v]) => v != null).sort((p, q) => p[0] - q[0]);
     const r = new Array(tracks.length).fill(null);
-    valid.forEach(([, i], k) => {
-      r[i] = valid.length > 1 ? k / (valid.length - 1) : 0.5;
-    });
+    for (let lo = 0; lo < valid.length;) {
+      let hi = lo + 1;
+      while (hi < valid.length && valid[hi][0] === valid[lo][0]) hi++;
+      const rank = valid.length > 1 ? (lo + hi - 1) / (2 * (valid.length - 1)) : 0.5;
+      for (let k = lo; k < hi; k++) r[valid[k][1]] = rank;
+      lo = hi;
+    }
     return r;
   }
 
@@ -490,7 +573,13 @@ const DJMixCore = (() => {
 
   // --- 7. Metadata Normalization & Windowed Variety ---
 
-  const baseTitle = (t) => (t.title || "").toLowerCase().replace(/\s*[-(\[].*$/, "").trim();
+  function baseTitle(t) {
+    let s = (t.title || "").toLowerCase();
+    s = s.replace(/\s*[(\[].*$/, "").replace(/\s+[-–—]\s+.*$/, "");
+    s = s.replace(/\s+(?:feat\.?|ft\.?|featuring|with)\s+.*$/, "");
+    s = s.replace(/\s+(?:v?\d+\.\d+|(?:pt\.?|part)\s*(?:\d+|[ivx]+)|remix|vip|edit|rework|bootleg|dub|mix|version|nightcore|slowed|sped\s*up|acoustic|live|instrumental|unplugged|remaster(?:ed)?)\b.*$/, "");
+    return s.replace(/[^\p{L}\p{N}\s]/gu, "").replace(/\s+/g, " ").trim();
+  }
 
   function trackArtistKeys(t) {
     if (Array.isArray(t.artistIds) && t.artistIds.length) {
@@ -535,9 +624,87 @@ const DJMixCore = (() => {
     return Math.sqrt(v);
   }
 
-  function clusterPockets(tracks, rnd) {
+  function clusterPockets(tracks, rnd, opts = {}) {
     const n = tracks.length;
-    if (n < 16) return [tracks.map((_, i) => i)];
+    const groupByVibe = !!opts.groupByVibe;
+    if (n < (groupByVibe ? 9 : 16)) return [tracks.map((_, i) => i)];
+
+    // When Group by Vibe is enabled, form substantial vibe chapters without isolating tiny BPM outliers,
+    // absorb minor/unclassified tracks by BPM-corridor + vibe fit, and chain by best actual bridge transition.
+    if (groupByVibe && n >= 40) {
+      const vibes = opts.trackVibes || tracks.map(classifyTrackVibe);
+      const weights = opts.weights || PROFILE_WEIGHTS.balanced;
+      const byTop = new Map();
+      const unclassified = [];
+      for (let i = 0; i < n; i++) {
+        const v = vibes[i];
+        if (!v) { unclassified.push(i); continue; }
+        if (!byTop.has(v.top)) byTop.set(v.top, []);
+        byTop.get(v.top).push(i);
+      }
+      const minChapter = Math.max(10, Math.min(18, Math.round(n * 0.12)));
+      const major = [...byTop.entries()].filter(([, arr]) => arr.length >= minChapter);
+      if (major.length >= 2) {
+        const minor = [...byTop.entries()].filter(([, arr]) => arr.length < minChapter).flatMap(([, arr]) => arr).concat(unclassified);
+        const centroids = major.map(([, arr]) => {
+          const avg = new Float64Array(VIBE_ARCHETYPES.length);
+          const bpms = [];
+          for (const idx of arr) {
+            const p = vibes[idx].probs;
+            for (let c = 0; c < avg.length; c++) avg[c] += p[c] / arr.length;
+            const fb = effectiveBpm(tracks[idx]);
+            if (fb != null) bpms.push(fb);
+          }
+          return { top: vibes[arr[0]].top, probs: avg, medBpm: bpms.length ? percentile(bpms, 0.5) : 110 };
+        });
+        const chapters = major.map(([, arr]) => arr.slice());
+        for (const idx of minor) {
+          const fb = effectiveBpm(tracks[idx]);
+          let bestC = 0, bestD = Infinity;
+          for (let c = 0; c < centroids.length; c++) {
+            const bpmD = fb != null ? Math.abs(Math.log2(fb / centroids[c].medBpm)) * 3.2 : 0;
+            const vibeD = vibes[idx] ? vibeClusterCost(vibes[idx], centroids[c]) : Math.abs((dancefloorEnergy(tracks[idx]) ?? 0.5) - 0.5);
+            const d = bpmD + 0.85 * vibeD;
+            if (d < bestD) { bestD = d; bestC = c; }
+          }
+          chapters[bestC].push(idx);
+        }
+        // Chain chapters from lowest energy starting chapter by best bridge-pair transition cost (BPM/key/vibe)
+        const chapterE = chapters.map((arr) => percentile(arr.map((i) => dancefloorEnergy(tracks[i]) ?? 0.5), 0.5));
+        let startC = 0;
+        for (let c = 1; c < chapters.length; c++) if (chapterE[c] < chapterE[startC]) startC = c;
+        const bridgeCost = (arrA, arrB) => {
+          const stepA = Math.max(1, Math.floor(arrA.length / 10));
+          const stepB = Math.max(1, Math.floor(arrB.length / 10));
+          let best = Infinity;
+          for (let ia = 0; ia < arrA.length; ia += stepA) {
+            const ta = tracks[arrA[ia]], ea = dancefloorEnergy(ta);
+            for (let ib = 0; ib < arrB.length; ib += stepB) {
+              const tb = tracks[arrB[ib]], eb = dancefloorEnergy(tb);
+              const c = transitionCost(ta, tb, (ea != null && eb != null) ? (eb - ea) : 0, weights);
+              if (c < best) best = c;
+            }
+          }
+          return best;
+        };
+        const used = new Uint8Array(chapters.length);
+        const ordered = [chapters[startC]];
+        used[startC] = 1;
+        let prevC = startC;
+        while (ordered.length < chapters.length) {
+          let nextC = -1, bestD = Infinity;
+          for (let c = 0; c < chapters.length; c++) {
+            if (used[c]) continue;
+            const d = bridgeCost(chapters[prevC], chapters[c]) + 0.45 * vibeClusterCost(centroids[prevC], centroids[c]) + 0.30 * Math.abs(chapterE[c] - chapterE[prevC]);
+            if (d < bestD) { bestD = d; nextC = c; }
+          }
+          used[nextC] = 1;
+          ordered.push(chapters[nextC]);
+          prevC = nextC;
+        }
+        return ordered;
+      }
+    }
 
     const bpms = tracks.map((t) => t.bpm).filter((x) => x != null && x > 0);
     if (bpms.length < 8) return [tracks.map((_, i) => i)];
@@ -563,6 +730,9 @@ const DJMixCore = (() => {
         (t.acousticness ?? 0.2) * 1.4,
         (t.speechiness ?? 0.06) * 1.3,
         (t.danceability ?? 0.6) * 1.0,
+        (t.valence ?? 0.5) * 1.1,
+        (t.energy ?? 0.6) * 1.0,
+        (t.instrumentalness ?? 0.1) * 0.9,
       ];
     });
 
@@ -681,7 +851,7 @@ const DJMixCore = (() => {
     { id: "house",    label: "House",       oct: false, mu: { bpm: 123, energy: 0.82, danceability: 0.77, acousticness: 0.04, instrumentalness: 0.35, speechiness: 0.05, valence: 0.52, durMin: 4.5 }, sd: { bpm: 6,  energy: 0.10, danceability: 0.09, acousticness: 0.08, instrumentalness: 0.32, speechiness: 0.05, valence: 0.18, durMin: 1.5 } },
     { id: "techno",   label: "Techno",      oct: false, mu: { bpm: 134, energy: 0.87, danceability: 0.66, acousticness: 0.02, instrumentalness: 0.72, speechiness: 0.05, valence: 0.22, durMin: 5.8 }, sd: { bpm: 9,  energy: 0.09, danceability: 0.11, acousticness: 0.06, instrumentalness: 0.24, speechiness: 0.05, valence: 0.14, durMin: 1.6 } },
     { id: "dnb",      label: "DnB / Hard",  oct: true,  mu: { bpm: 168, energy: 0.92, danceability: 0.55, acousticness: 0.02, instrumentalness: 0.45, speechiness: 0.08, valence: 0.32, durMin: 4.3 }, sd: { bpm: 12, energy: 0.08, danceability: 0.11, acousticness: 0.06, instrumentalness: 0.32, speechiness: 0.07, valence: 0.18, durMin: 1.2 } },
-    { id: "latin",    label: "Latin / Afro",oct: false, mu: { bpm: 98,  energy: 0.77, danceability: 0.81, acousticness: 0.16, instrumentalness: 0.01, speechiness: 0.12, valence: 0.74, durMin: 3.3 }, sd: { bpm: 10, energy: 0.11, danceability: 0.09, acousticness: 0.15, instrumentalness: 0.06, speechiness: 0.08, valence: 0.15, durMin: 0.8 } },
+    { id: "latin",    label: "Latin / Afro",oct: true,  mu: { bpm: 98,  energy: 0.77, danceability: 0.81, acousticness: 0.16, instrumentalness: 0.01, speechiness: 0.12, valence: 0.74, durMin: 3.3 }, sd: { bpm: 10, energy: 0.11, danceability: 0.09, acousticness: 0.15, instrumentalness: 0.06, speechiness: 0.08, valence: 0.15, durMin: 0.8 } },
     { id: "hiphop",   label: "Hip-Hop",     oct: true,  mu: { bpm: 93,  energy: 0.65, danceability: 0.79, acousticness: 0.12, instrumentalness: 0.01, speechiness: 0.28, valence: 0.46, durMin: 3.2 }, sd: { bpm: 14, energy: 0.14, danceability: 0.10, acousticness: 0.14, instrumentalness: 0.06, speechiness: 0.12, valence: 0.18, durMin: 0.9 } },
     { id: "pop",      label: "Pop",         oct: false, mu: { bpm: 115, energy: 0.71, danceability: 0.69, acousticness: 0.18, instrumentalness: 0.01, speechiness: 0.06, valence: 0.62, durMin: 3.3 }, sd: { bpm: 14, energy: 0.12, danceability: 0.10, acousticness: 0.16, instrumentalness: 0.06, speechiness: 0.05, valence: 0.17, durMin: 0.8 } },
     { id: "rnb",      label: "R&B / Soul",  oct: false, mu: { bpm: 88,  energy: 0.53, danceability: 0.68, acousticness: 0.34, instrumentalness: 0.02, speechiness: 0.09, valence: 0.45, durMin: 4.0 }, sd: { bpm: 16, energy: 0.13, danceability: 0.11, acousticness: 0.20, instrumentalness: 0.08, speechiness: 0.07, valence: 0.17, durMin: 1.0 } },
@@ -918,45 +1088,152 @@ const DJMixCore = (() => {
     };
   }
 
+  // O(N log N) two-pointer count of other tracks within +/-6% raw BPM for each track.
+  function computeRawBpmDensity(tracks, indices = null) {
+    const m = indices ? indices.length : tracks.length;
+    const density = new Int32Array(m);
+    const valid = [];
+    for (let i = 0; i < m; i++) {
+      const b = tracks[indices ? indices[i] : i].bpm;
+      if (validBpm(b)) valid.push([b, i]);
+    }
+    valid.sort((a, b) => a[0] - b[0]);
+    let l = 0, r = 0;
+    for (let i = 0; i < valid.length; i++) {
+      const b = valid[i][0];
+      while (l < valid.length && valid[l][0] < b * 0.94) l++;
+      while (r < valid.length && valid[r][0] <= b * 1.06) r++;
+      density[valid[i][1]] = Math.max(0, r - l - 1);
+    }
+    return density;
+  }
+
+  // Sparse k-NN candidate graph in O(m log m) via raw-BPM, Camelot, and energy buckets (zero O(m^2) matrix).
+  async function buildSparseNeighbors(tracks, indices, dna, weights, k = 28, opts = {}) {
+    const m = indices.length;
+    const rawE = indices.map((idx) => dancefloorEnergy(tracks[idx]));
+    const vibeW = opts.groupByVibe ? 0.32 : 0;
+    const vibes = vibeW > 0 ? (opts.trackVibes || indices.map((idx) => classifyTrackVibe(tracks[idx]))) : null;
+    const rawDens = computeRawBpmDensity(tracks, indices);
+    const bpmList = indices.map((idx, li) => [validBpm(tracks[idx].bpm) ? tracks[idx].bpm : 110, li]).sort((a, b) => a[0] - b[0]);
+    const bpmPos = new Int32Array(m);
+    for (let p = 0; p < m; p++) bpmPos[bpmList[p][1]] = p;
+
+    const camBuckets = Array.from({ length: 24 }, () => []);
+    for (let li = 0; li < m; li++) {
+      const c = tracks[indices[li]].cam;
+      if (c) camBuckets[(c.n - 1) * 2 + (c.l === "B" ? 1 : 0)].push(li);
+    }
+
+    const adj = new Array(m);
+    const seen = new Int32Array(m).fill(-1);
+    for (let li = 0; li < m; li++) {
+      if (li && li % 256 === 0) await new Promise(resolve => setTimeout(resolve, 0));
+      const cands = [];
+      const addCand = (v) => {
+        if (v !== li && seen[v] !== li) { seen[v] = li; cands.push(v); }
+      };
+      // 1) Closest raw-BPM neighbors
+      const bp = bpmPos[li];
+      const rad = Math.min(34, m - 1);
+      for (let d = 1; d <= rad; d++) {
+        if (bp - d >= 0) addCand(bpmList[bp - d][1]);
+        if (bp + d < m) addCand(bpmList[bp + d][1]);
+      }
+      // 2) Compatible Camelot neighbors (same, +/-1, relative A<->B), gated against cross-corridor jumps in dense pockets
+      const tu = tracks[indices[li]];
+      const c = tu.cam;
+      if (c) {
+        const compatIds = [
+          (c.n - 1) * 2 + (c.l === "B" ? 1 : 0),
+          (c.n - 1) * 2 + (c.l === "B" ? 0 : 1),
+          (c.n % 12) * 2 + (c.l === "B" ? 1 : 0),
+          ((c.n + 10) % 12) * 2 + (c.l === "B" ? 1 : 0),
+        ];
+        for (const bid of compatIds) {
+          const bkt = camBuckets[bid];
+          if (!bkt.length) continue;
+          const step = Math.max(1, Math.floor(bkt.length / 8));
+          for (let j = 0; j < bkt.length && cands.length < 110; j += step) {
+            const v = bkt[j];
+            const tv = tracks[indices[v]];
+            if (rawDens[li] >= 4 && validBpm(tu.bpm) && validBpm(tv.bpm) && Math.abs(tv.bpm - tu.bpm) / Math.sqrt(tu.bpm * tv.bpm) > 0.08) {
+              continue;
+            }
+            addCand(v);
+          }
+        }
+      }
+      const eu = rawE[li];
+      const vu = vibes ? vibes[li] : null;
+      const scored = cands.map((v) => {
+        const tv = tracks[indices[v]];
+        const eDelta = (rawE[v] != null && eu != null) ? (rawE[v] - eu) : 0;
+        const vc = vibeW > 0 ? vibeW * vibeClusterCost(vu, vibes[v]) : 0;
+        const { mult } = bpmDiffPct(tu.bpm, tv.bpm);
+        const halfExtra = mult !== 1 && Math.min(rawDens[li], rawDens[v]) >= 6 ? 1.85 : 0;
+        return [transitionCost(tu, tv, eDelta, weights) + vc + halfExtra, v];
+      });
+      scored.sort((a, b) => a[0] - b[0]);
+      adj[li] = scored.slice(0, k);
+    }
+    return adj;
+  }
+
+  // --- 9. Main Optimizer (v5): Multi-Start + LAHC + O(1) Prefix Sums + DLB + GLS ---
+
   async function orderSection(tracks, opts = {}) {
     const n = tracks.length;
     if (n < 3) return tracks.map((_, i) => i);
 
     const {
-      steps = Math.max(70000, Math.min(240000, n * 950)),
+      steps = Math.max(55000, Math.min(220000, n * 850)),
       yieldEvery = 15000,
       preset = "auto",
       seed = 1,
+      pinEnds = false,
+      startNode = null,
+      skipArc = false,
+      groupByVibe = false,
+      initOrder: customInit = null,
     } = opts;
+
+    if (pinEnds && n <= 3) return tracks.map((_, i) => i);
 
     const rnd = mulberry32(seed);
     const dna = opts.dna || analyzePlaylist(tracks);
     const weights = PROFILE_WEIGHTS[dna.mixProfile] || PROFILE_WEIGHTS.balanced;
+    const trackVibes = tracks.map(classifyTrackVibe);
+    // Bounded soft vibe cohesion: groups compatible-BPM/key tracks into vibe chapters,
+    // strictly below BPM jumps, off-wheel Camelot clashes, and artist/title repeats.
+    const vibeChapterW = groupByVibe ? 0.32 : 0.10;
     const rawEnergy = tracks.map(dancefloorEnergy);
-    const E = energyRank(tracks);
+    const E = opts.sectionArc?.ranks ?? energyRank(tracks);
     const validRaw = rawEnergy.filter((v) => v != null);
     const energyStd = stdDev(validRaw);
 
     const autoResolved = dna.recommendedPreset === "journey" ? "auto" : dna.recommendedPreset;
     const effectivePreset = preset === "auto" ? autoResolved : preset;
-    const arcScale = effectivePreset === "chill" ? 0.2 : validRaw.length < 3 ? 0 : clip(energyStd / 0.14, 0.15, 1.0);
+    const arcScale = skipArc ? 0 : (opts.sectionArc ? 1 : effectivePreset === "chill" ? 0.2 : validRaw.length < 3 ? 0 : clip(energyStd / 0.14, 0.15, 1.0));
 
     const T = new Float32Array(n);
-    for (let i = 0; i < n; i++) T[i] = target(i / (n - 1), n, effectivePreset);
+    for (let i = 0; i < n; i++) T[i] = opts.sectionArc?.targets[i] ?? target(i / (n - 1), n, effectivePreset);
 
     const DEADBAND = 0.12;
     const ARC_CAP = 0.95;
-    const arcW = (dna.mixProfile === "open_format" ? 0.95 : 1.5) * arcScale;
+    const arcW = (groupByVibe ? 0.85 : (dna.mixProfile === "open_format" ? 0.95 : 1.5)) * arcScale;
     const arcMat = new Float32Array(n * n);
-    for (let u = 0; u < n; u++) {
-      const eu = E[u];
-      if (eu == null) continue;
-      const base = u * n;
-      for (let pos = 0; pos < n; pos++) {
-        const diff = Math.abs(eu - T[pos]);
-        if (diff > DEADBAND) {
-          const excess = diff - DEADBAND;
-          arcMat[base + pos] = Math.min(ARC_CAP, arcW * (excess * excess * 3.5 + 0.45 * excess));
+    if (arcW > 0) {
+      for (let u = 0; u < n; u++) {
+        const eu = E[u];
+        if (eu == null) continue;
+        const base = u * n;
+        for (let pos = 0; pos < n; pos++) {
+          const diff = Math.abs(eu - T[pos]);
+          if (diff > DEADBAND) {
+            const excess = diff - DEADBAND;
+            arcMat[base + pos] = Math.min(ARC_CAP, arcW * (excess * excess * 3.5 + 0.45 * excess));
+          }
         }
       }
     }
@@ -964,16 +1241,39 @@ const DJMixCore = (() => {
     const titles = tracks.map(baseTitle);
     const artists = tracks.map(trackArtistKeys);
     const albums = tracks.map((t) => (t.album || "").toLowerCase());
+    const rawDens = computeRawBpmDensity(tracks);
+    const bpms = new Float64Array(n);
+    for (let i = 0; i < n; i++) bpms[i] = validBpm(tracks[i].bpm) ? tracks[i].bpm : 0;
+
+    // O(1) strictly reversal-invariant tempo-sawtooth penalty on consecutive triples (u, v, w)
+    function sawTriple(u, v, w) {
+      const bu = bpms[u], bv = bpms[v], bw = bpms[w];
+      if (bu > 0 && bv > 0 && bw > 0) {
+        const d1 = bv - bu, d2 = bw - bv;
+        if (d1 * d2 < 0) {
+          const minStep = Math.min(Math.abs(d1), Math.abs(d2)) / bv;
+          if (minStep > 0.0065) return Math.min(0.45, 11.0 * (minStep - 0.0065));
+        }
+      }
+      return 0;
+    }
 
     const W = new Float32Array(n * n);
     for (let u = 0; u < n; u++) {
       const tu = tracks[u];
+      const vu = trackVibes[u];
       const base = u * n;
       for (let v = 0; v < n; v++) {
         if (u === v) continue;
         const tv = tracks[v];
         const eDelta = (rawEnergy[v] != null && rawEnergy[u] != null) ? (rawEnergy[v] - rawEnergy[u]) : 0;
-        W[base + v] = transitionCost(tu, tv, eDelta, weights);
+        const { pct, mult } = bpmDiffPct(tu.bpm, tv.bpm);
+        const minDens = Math.min(rawDens[u], rawDens[v]);
+        const halfRisk = mult !== 1 ? (minDens >= 6 ? 1.85 : minDens >= 3 ? 1.05 : 0.45) : 0;
+        const tempoRisk = pct == null ? 0.55 : halfRisk + 0.95 * ramp(pct, 0.045, 0.075);
+        const keyRisk = !tu.cam || !tv.cam ? 0.225 : (offWheel(tu.cam, tv.cam) ? 0.85 : keyCost(tu.cam, tv.cam) > 0.14 ? 0.45 : 0);
+        W[base + v] = transitionCost(tu, tv, eDelta, weights) + vibeChapterW * vibeClusterCost(vu, trackVibes[v])
+          + tempoRisk + keyRisk;
       }
     }
 
@@ -982,42 +1282,29 @@ const DJMixCore = (() => {
       const base = u * n;
       for (let v = u + 1; v < n; v++) {
         let rep = 0;
-        if (titles[u] && titles[u] === titles[v]) rep += 2.2;
-        else if (hasArtistOverlap(artists[u], artists[v])) rep += 1.3;
-        if (albums[u] && albums[u] === albums[v]) rep += 0.45;
+        if (titles[u] && titles[u] === titles[v]) rep += 5.6;
+        else if (hasArtistOverlap(artists[u], artists[v])) rep += 3.6;
+        if (albums[u] && albums[u] === albums[v]) rep += 0.55;
+        if (rep >= 2.1) {
+          W[base + v] += 0.55;
+          W[v * n + u] += 0.55;
+        }
         R[base + v] = rep;
         R[v * n + u] = rep;
       }
     }
 
     const K = Math.min(5, Math.max(1, Math.floor(n / 4)));
-
-    const localPockets = clusterPockets(tracks, rnd);
-    let initOrder = [];
-    for (let p = 0; p < localPockets.length; p++) {
-      let startNode = null;
-      if (initOrder.length > 0) {
-        const prev = initOrder[initOrder.length - 1];
-        let best = localPockets[p][0], bestC = Infinity;
-        for (const cand of localPockets[p]) {
-          if (W[prev * n + cand] < bestC) { bestC = W[prev * n + cand]; best = cand; }
-        }
-        startNode = best;
-      }
-      initOrder.push(...ham2(localPockets[p], W, n, startNode));
-    }
-
-    const o = Int32Array.from(initOrder);
-
-    // Steep repetition decay: back-to-back (1.0) and A-B-A ping-pong (0.55) outweigh distant d=4..5 repeats
-    const repDecay = [0, 1.0, 0.55, 0.22, 0.09, 0.04];
+    // Steep repetition decay: back-to-back (1.0) and A-B-A ping-pong (0.65) decisively outweigh soft vibe cohesion
+    const repDecay = [0, 1.0, 0.65, 0.25, 0.10, 0.04];
 
     function fullCost(arr) {
       let c = 0;
       for (let i = 0; i < n; i++) {
         const u = arr[i];
-        c += arcMat[u * n + i];
+        if (arcW > 0) c += arcMat[u * n + i];
         if (i > 0) c += W[arr[i - 1] * n + u];
+        if (i >= 2) c += sawTriple(arr[i - 2], arr[i - 1], u);
         const lim = Math.min(K, i);
         for (let d = 1; d <= lim; d++) {
           const r = R[arr[i - d] * n + u];
@@ -1026,6 +1313,77 @@ const DJMixCore = (() => {
       }
       return c;
     }
+
+    let initOrder;
+    if (Array.isArray(customInit) && customInit.length === n) {
+      initOrder = customInit.slice();
+    } else if (pinEnds) {
+      initOrder = Array.from({ length: n }, (_, i) => i);
+    } else {
+      const localPockets = clusterPockets(tracks, rnd, { groupByVibe, trackVibes, weights });
+      if (startNode != null && localPockets.length > 1) {
+        const pIdx = localPockets.findIndex((p) => p.includes(startNode));
+        if (pIdx > 0) {
+          const [firstP] = localPockets.splice(pIdx, 1);
+          localPockets.unshift(firstP);
+        }
+      }
+      initOrder = [];
+      for (let p = 0; p < localPockets.length; p++) {
+        let sNode = p === 0 ? startNode : null;
+        if (initOrder.length > 0) {
+          const prev = initOrder[initOrder.length - 1];
+          let best = localPockets[p][0], bestC = Infinity;
+          for (const cand of localPockets[p]) {
+            if (W[prev * n + cand] < bestC) { bestC = W[prev * n + cand]; best = cand; }
+          }
+          sNode = best;
+        }
+        initOrder.push(...ham2(localPockets[p], W, n, sNode));
+      }
+
+      // Multi-start warm start for small playlists (n <= 40): compare pocket HAM-2 against alternative anchors
+      if (n <= 40 && startNode == null) {
+        const allIdx = Array.from({ length: n }, (_, i) => i);
+        let bestInit = initOrder;
+        let bestInitC = fullCost(initOrder);
+        const altStarts = [null];
+        let minE = Infinity, minEi = 0, maxE = -Infinity, maxEi = 0;
+        for (let i = 0; i < n; i++) {
+          const e = rawEnergy[i];
+          if (e != null) {
+            if (e < minE) { minE = e; minEi = i; }
+            if (e > maxE) { maxE = e; maxEi = i; }
+          }
+        }
+        altStarts.push(minEi, maxEi);
+        for (const sNode of altStarts) {
+          const cand = ham2(allIdx, W, n, sNode);
+          const cc = fullCost(cand);
+          if (cc < bestInitC) { bestInitC = cc; bestInit = cand; }
+        }
+        initOrder = bestInit;
+      }
+    }
+
+    const o = Int32Array.from(initOrder);
+    const minPos = pinEnds ? 1 : 0;
+    const maxPos = pinEnds ? n - 2 : n - 1;
+    const span = maxPos - minPos + 1;
+
+    // O(1) asymmetric 2-opt prefix sums: fwd[p] = sum_{t<p} W[o[t], o[t+1]], rev[p] = sum_{t<p} W[o[t+1], o[t]]
+    const fwd = new Float64Array(n);
+    const rev = new Float64Array(n);
+    function rebuildPrefix(from = 1) {
+      const start = Math.max(1, from);
+      if (start === 1) { fwd[0] = 0; rev[0] = 0; }
+      for (let p = start; p < n; p++) {
+        const a = o[p - 1], b = o[p];
+        fwd[p] = fwd[p - 1] + W[a * n + b];
+        rev[p] = rev[p - 1] + W[b * n + a];
+      }
+    }
+    rebuildPrefix(1);
 
     function repeatRange(arr, lo, hi) {
       const start = Math.max(0, lo - K);
@@ -1047,10 +1405,12 @@ const DJMixCore = (() => {
       let c = repeatRange(arr, lo, hi);
       if (lo > 0) c += W[arr[lo - 1] * n + arr[lo]];
       for (let i = lo; i <= hi; i++) {
-        c += arcMat[arr[i] * n + i];
+        if (arcW > 0) c += arcMat[arr[i] * n + i];
         if (i < hi) c += W[arr[i] * n + arr[i + 1]];
       }
       if (hi < n - 1) c += W[arr[hi] * n + arr[hi + 1]];
+      const sLo = Math.max(1, lo - 1), sHi = Math.min(n - 2, hi + 1);
+      for (let p = sLo; p <= sHi; p++) c += sawTriple(arr[p - 1], arr[p], arr[p + 1]);
       return c;
     }
 
@@ -1077,12 +1437,47 @@ const DJMixCore = (() => {
       }
     }
 
+    // O(1) asymmetric edge delta via fwd/rev prefix sums + O(K^2) boundary-only artist repetition delta
     function evalReverse(arr, i, j) {
-      const before = rangeCost(arr, i, j);
-      applyReverse(arr, i, j);
-      const after = rangeCost(arr, i, j);
-      applyReverse(arr, i, j);
-      return after - before;
+      let d = (rev[j] - rev[i]) - (fwd[j] - fwd[i]);
+      if (i > 0) d += W[arr[i - 1] * n + arr[j]] - W[arr[i - 1] * n + arr[i]];
+      if (j < n - 1) d += W[arr[i] * n + arr[j + 1]] - W[arr[j] * n + arr[j + 1]];
+
+      if (arcW > 0) {
+        for (let p = i; p <= j; p++) {
+          d += arcMat[arr[i + j - p] * n + p] - arcMat[arr[p] * n + p];
+        }
+      }
+
+      const leftStart = Math.max(0, i - K);
+      for (let p = leftStart; p < i; p++) {
+        const u = arr[p];
+        const qMax = Math.min(j, p + K);
+        for (let q = i; q <= qMax; q++) {
+          const dec = repDecay[q - p];
+          const rB = R[u * n + arr[q]];
+          const rA = R[u * n + arr[i + j - q]];
+          if (rA !== rB) d += (rA - rB) * dec;
+        }
+      }
+      const rightEnd = Math.min(n - 1, j + K);
+      for (let q = j + 1; q <= rightEnd; q++) {
+        const v = arr[q];
+        const pMin = Math.max(i, q - K);
+        for (let p = pMin; p <= j; p++) {
+          const dec = repDecay[q - p];
+          const rB = R[arr[p] * n + v];
+          const rA = R[arr[i + j - p] * n + v];
+          if (rA !== rB) d += (rA - rB) * dec;
+        }
+      }
+      const atRev = (pos) => (pos >= i && pos <= j ? arr[i + j - pos] : arr[pos]);
+      const c0 = i - 1, c1 = i, c2 = j, c3 = j + 1;
+      if (c0 >= 1 && c0 <= n - 2) d += sawTriple(atRev(c0 - 1), atRev(c0), atRev(c0 + 1)) - sawTriple(arr[c0 - 1], arr[c0], arr[c0 + 1]);
+      if (c1 >= 1 && c1 <= n - 2 && c1 !== c0) d += sawTriple(atRev(c1 - 1), atRev(c1), atRev(c1 + 1)) - sawTriple(arr[c1 - 1], arr[c1], arr[c1 + 1]);
+      if (c2 >= 1 && c2 <= n - 2 && c2 !== c0 && c2 !== c1) d += sawTriple(atRev(c2 - 1), atRev(c2), atRev(c2 + 1)) - sawTriple(arr[c2 - 1], arr[c2], arr[c2 + 1]);
+      if (c3 >= 1 && c3 <= n - 2 && c3 !== c0 && c3 !== c1 && c3 !== c2) d += sawTriple(atRev(c3 - 1), atRev(c3), atRev(c3 + 1)) - sawTriple(arr[c3 - 1], arr[c3], arr[c3 + 1]);
+      return d;
     }
 
     const tmpBlock = new Int32Array(4);
@@ -1096,118 +1491,185 @@ const DJMixCore = (() => {
       for (let t = 0; t < len; t++) arr[newPos + t] = tmpBlock[t];
     }
 
+    const swapBuf = new Int32Array(n);
+    // Swaps contiguous blocks [a..b] and [b+1..c] in-place (orientation-preserving 3-opt / Or-opt)
+    function applyBlockSwap(arr, a, b, c) {
+      let w = 0;
+      for (let k = b + 1; k <= c; k++) swapBuf[w++] = arr[k];
+      for (let k = a; k <= b; k++) swapBuf[w++] = arr[k];
+      for (let k = 0; k < w; k++) arr[a + k] = swapBuf[k];
+    }
+
+    // Strictly O(K^2) repeat sum across 3 segment cuts [0..cut1-1], [cut1..cut2-1], [cut2..cut3-1], [cut3..n-1]
+    function crossCutRepeats(atFn, cut1, cut2, cut3) {
+      let s = 0;
+      const b0 = 0, b1 = cut1, b2 = cut2, b3 = cut3, b4 = n;
+      const segs = [b0, b1, b2, b3, b4];
+      for (let s1 = 0; s1 < 4; s1++) {
+        const lo1 = segs[s1], hi1 = segs[s1 + 1] - 1;
+        if (lo1 > hi1) continue;
+        for (let s2 = s1 + 1; s2 < 4; s2++) {
+          const lo2 = segs[s2], hi2 = segs[s2 + 1] - 1;
+          if (lo2 > hi2 || lo2 - hi1 > K) continue;
+          const pStart = Math.max(lo1, lo2 - K);
+          for (let p = pStart; p <= hi1; p++) {
+            const u = atFn(p);
+            const qEnd = Math.min(hi2, p + K);
+            for (let q = lo2; q <= qEnd; q++) {
+              const r = R[u * n + atFn(q)];
+              if (r) s += r * repDecay[q - p];
+            }
+          }
+        }
+      }
+      return s;
+    }
+
+    // Zero-mutation O(K^2) exact delta for swapping blocks [a..b] and [b+1..c]
+    function evalBlockSwap(arr, a, b, c, earlyCutoff = Infinity) {
+      const lenA = b - a + 1;
+      const lenB = c - b;
+      const mid = a + lenB;
+      let d = W[arr[c] * n + arr[a]] - W[arr[b] * n + arr[b + 1]];
+      if (a > 0) d += W[arr[a - 1] * n + arr[b + 1]] - W[arr[a - 1] * n + arr[a]];
+      if (c < n - 1) d += W[arr[b] * n + arr[c + 1]] - W[arr[c] * n + arr[c + 1]];
+
+      const atBefore = (pos) => arr[pos];
+      const atAfter = (pos) => {
+        if (pos < a || pos > c) return arr[pos];
+        return pos < mid ? arr[pos + lenA] : arr[pos - lenB];
+      };
+
+      if (arcW > 0) {
+        for (let p = a; p <= c; p++) {
+          d += arcMat[atAfter(p) * n + p] - arcMat[arr[p] * n + p];
+        }
+      }
+
+      // Sawtooth boundary centers: before {a-1, a, b, b+1, c, c+1}, after {a-1, a, mid-1, mid, c, c+1}
+      const addSaw = (atFn, p0, p1, p2, p3, p4, p5) => {
+        let s = 0;
+        if (p0 >= 1 && p0 <= n - 2) s += sawTriple(atFn(p0 - 1), atFn(p0), atFn(p0 + 1));
+        if (p1 >= 1 && p1 <= n - 2 && p1 !== p0) s += sawTriple(atFn(p1 - 1), atFn(p1), atFn(p1 + 1));
+        if (p2 >= 1 && p2 <= n - 2 && p2 !== p0 && p2 !== p1) s += sawTriple(atFn(p2 - 1), atFn(p2), atFn(p2 + 1));
+        if (p3 >= 1 && p3 <= n - 2 && p3 !== p0 && p3 !== p1 && p3 !== p2) s += sawTriple(atFn(p3 - 1), atFn(p3), atFn(p3 + 1));
+        if (p4 >= 1 && p4 <= n - 2 && p4 !== p0 && p4 !== p1 && p4 !== p2 && p4 !== p3) s += sawTriple(atFn(p4 - 1), atFn(p4), atFn(p4 + 1));
+        if (p5 >= 1 && p5 <= n - 2 && p5 !== p0 && p5 !== p1 && p5 !== p2 && p5 !== p3 && p5 !== p4) s += sawTriple(atFn(p5 - 1), atFn(p5), atFn(p5 + 1));
+        return s;
+      };
+      d += addSaw(atAfter, a - 1, a, mid - 1, mid, c, c + 1) - addSaw(atBefore, a - 1, a, b, b + 1, c, c + 1);
+
+      const repBefore = crossCutRepeats(atBefore, a, b + 1, c + 1);
+      if (d - repBefore >= earlyCutoff) return d - repBefore;
+      const repAfter = crossCutRepeats(atAfter, a, mid, c + 1);
+      return d + (repAfter - repBefore);
+    }
+
     function evalOrOpt(arr, i, len, newPos) {
-      const lo = Math.min(i, newPos);
-      const hi = Math.max(i + len - 1, newPos + len - 1);
-      const before = rangeCost(arr, lo, hi);
-      applyOrOpt(arr, i, len, newPos);
-      const after = rangeCost(arr, lo, hi);
-      applyOrOpt(arr, newPos, len, i);
-      return after - before;
+      if (newPos === i) return 0;
+      if (newPos < i) return evalBlockSwap(arr, newPos, i - 1, i + len - 1);
+      return evalBlockSwap(arr, i, i + len - 1, newPos + len - 1);
     }
 
-    const maxRevLen = Math.min(20, n - 1);
-    const maxOrDist = Math.min(28, n - 1);
-    const uphill = [];
-    for (let m = 0; m < 600; m++) {
-      const u = rnd();
-      let d = 0;
-      if (u < 0.45) {
-        const len = 1 + Math.floor(rnd() * Math.min(4, n - 2));
-        const i = Math.floor(rnd() * (n - len + 1));
-        const lo = Math.max(0, i - maxOrDist);
-        const hi = Math.min(n - len, i + maxOrDist);
-        const p = lo + Math.floor(rnd() * (hi - lo + 1));
-        if (p !== i) d = evalOrOpt(o, i, len, p);
-      } else if (u < 0.80) {
-        const len = 2 + Math.floor(rnd() * Math.max(1, maxRevLen - 1));
-        const i = Math.floor(rnd() * (n - len + 1));
-        d = evalReverse(o, i, i + len - 1);
-      } else {
-        const i = Math.floor(rnd() * n);
-        const j = Math.floor(rnd() * n);
-        if (i !== j) d = evalSwap(o, Math.min(i, j), Math.max(i, j));
-      }
-      if (d > 1e-6) uphill.push(d);
-    }
-
-    let T0 = 1.0, Tend = 0.005;
-    if (uphill.length >= 10) {
-      const meanUp = uphill.reduce((a, b) => a + b, 0) / uphill.length;
-      T0 = Math.max(0.05, -meanUp / Math.log(0.8));
-      for (let it = 0; it < 8; it++) {
-        let acc = 0;
-        for (let k = 0; k < uphill.length; k++) acc += Math.exp(-uphill[k] / T0);
-        acc /= uphill.length;
-        if (acc <= 0.001 || acc >= 0.999) break;
-        T0 *= Math.log(acc) / Math.log(0.8);
-      }
-      const p05 = percentile(uphill, 0.05);
-      Tend = Math.max(1e-4, Math.min(T0 * 0.05, -Math.max(p05, 0.01) / Math.log(0.005)));
-    }
-
-    let curCost = fullCost(o);
-    let bestCost = curCost;
+    // --- Multi-Start Late Acceptance Hill Climbing (LAHC) ---
+    let bestCost = fullCost(o);
     const best = Int32Array.from(o);
-    const ratio = Tend / T0;
 
-    for (let s = 0; s < steps; s++) {
-      if (yieldEvery && s > 0 && s % yieldEvery === 0) {
-        await new Promise((r) => setTimeout(r, 0));
+    const numStarts = (!pinEnds && n <= 48 && steps >= 2000 && !customInit) ? 3 : 1;
+    const startSeeds = [initOrder];
+    if (numStarts > 1) {
+      const allIdx = Array.from({ length: n }, (_, i) => i);
+      let minB = Infinity, minBi = 0, maxB = -Infinity, maxBi = 0;
+      for (let i = 0; i < n; i++) {
+        const b = bpms[i] || 110;
+        if (b < minB) { minB = b; minBi = i; }
+        if (b > maxB) { maxB = b; maxBi = i; }
       }
-      const temp = T0 * Math.pow(ratio, s / steps);
-      const mv = rnd();
-      let d = 0;
+      startSeeds.push(ham2(allIdx, W, n, minBi), ham2(allIdx, W, n, maxBi));
+    }
 
-      if (mv < 0.45 && n >= 4) {
-        const len = 1 + Math.floor(rnd() * Math.min(4, n - 2));
-        const i = Math.floor(rnd() * (n - len + 1));
-        const dist = s > steps * 0.6 ? Math.min(18, n - len) : n - len;
-        const lo = Math.max(0, i - dist);
-        const hi = Math.min(n - len, i + dist);
-        const p = lo + Math.floor(rnd() * (hi - lo + 1));
-        if (p === i) continue;
-        d = evalOrOpt(o, i, len, p);
-        if (d <= 0 || rnd() < Math.exp(-d / temp)) {
-          applyOrOpt(o, i, len, p);
-          curCost += d;
-          if (curCost < bestCost) { bestCost = curCost; best.set(o); }
+    const L = Math.min(180, Math.max(40, Math.floor(n * 0.6)));
+    const hist = new Float64Array(L);
+    const maxRevLen = Math.min(22, Math.max(2, span - 1));
+    const maxOrLen = Math.min(3, Math.max(1, span - 2));
+    const stepsPerStart = Math.floor(steps / numStarts);
+
+    for (let st = 0; st < numStarts; st++) {
+      o.set(startSeeds[st]);
+      rebuildPrefix(1);
+      let curCost = fullCost(o);
+      if (curCost < bestCost) { bestCost = curCost; best.set(o); }
+      hist.fill(curCost);
+
+      for (let s = 0; s < stepsPerStart; s++) {
+        if (yieldEvery && s > 0 && s % yieldEvery === 0) {
+          await new Promise((r) => setTimeout(r, 0));
         }
-      } else if (mv < 0.80) {
-        const len = 2 + Math.floor(rnd() * Math.max(1, maxRevLen - 1));
-        const i = Math.floor(rnd() * (n - len + 1));
-        const j = i + len - 1;
-        d = evalReverse(o, i, j);
-        if (d <= 0 || rnd() < Math.exp(-d / temp)) {
-          applyReverse(o, i, j);
-          curCost += d;
-          if (curCost < bestCost) { bestCost = curCost; best.set(o); }
+        const vIdx = s % L;
+        const refCost = hist[vIdx];
+        const mv = rnd();
+
+        if (mv < 0.45 && span >= 4) {
+          const len = 1 + Math.floor(rnd() * maxOrLen);
+          const i = minPos + Math.floor(rnd() * (span - len + 1));
+          const dist = s > stepsPerStart * 0.65 ? Math.min(20, span - len) : span - len;
+          const lo = Math.max(minPos, i - dist);
+          const hi = Math.min(maxPos - len + 1, i + dist);
+          const p = lo + Math.floor(rnd() * (hi - lo + 1));
+          if (p === i) continue;
+          const d = evalOrOpt(o, i, len, p);
+          const candCost = curCost + d;
+          if (d <= 0 || candCost <= refCost) {
+            applyOrOpt(o, i, len, p);
+            curCost = candCost;
+            rebuildPrefix(Math.min(i, p));
+            if (curCost < bestCost) { bestCost = curCost; best.set(o); }
+          }
+        } else if (mv < 0.80 && span >= 3) {
+          const len = 2 + Math.floor(rnd() * Math.max(1, maxRevLen - 1));
+          const i = minPos + Math.floor(rnd() * (span - len + 1));
+          const j = i + len - 1;
+          const d = evalReverse(o, i, j);
+          const candCost = curCost + d;
+          if (d <= 0 || candCost <= refCost) {
+            applyReverse(o, i, j);
+            curCost = candCost;
+            rebuildPrefix(i);
+            if (curCost < bestCost) { bestCost = curCost; best.set(o); }
+          }
+        } else if (mv < 0.95 && span >= 2) {
+          let i = minPos + Math.floor(rnd() * span);
+          let j = minPos + Math.floor(rnd() * span);
+          if (i === j) continue;
+          if (i > j) { const t = i; i = j; j = t; }
+          const d = evalSwap(o, i, j);
+          const candCost = curCost + d;
+          if (d <= 0 || candCost <= refCost) {
+            const t = o[i]; o[i] = o[j]; o[j] = t;
+            curCost = candCost;
+            rebuildPrefix(i);
+            if (curCost < bestCost) { bestCost = curCost; best.set(o); }
+          }
+        } else if (span >= 2) {
+          const i = minPos + Math.floor(rnd() * (span - 1));
+          const d = evalSwap(o, i, i + 1);
+          const candCost = curCost + d;
+          if (d <= 0 || candCost <= refCost) {
+            const t = o[i]; o[i] = o[i + 1]; o[i + 1] = t;
+            curCost = candCost;
+            rebuildPrefix(i);
+            if (curCost < bestCost) { bestCost = curCost; best.set(o); }
+          }
         }
-      } else if (mv < 0.95) {
-        let i = Math.floor(rnd() * n);
-        let j = Math.floor(rnd() * n);
-        if (i === j) continue;
-        if (i > j) { const t = i; i = j; j = t; }
-        d = evalSwap(o, i, j);
-        if (d <= 0 || rnd() < Math.exp(-d / temp)) {
-          const t = o[i]; o[i] = o[j]; o[j] = t;
-          curCost += d;
-          if (curCost < bestCost) { bestCost = curCost; best.set(o); }
-        }
-      } else {
-        const i = Math.floor(rnd() * (n - 1));
-        d = evalSwap(o, i, i + 1);
-        if (d <= 0 || rnd() < Math.exp(-d / temp)) {
-          const t = o[i]; o[i] = o[i + 1]; o[i + 1] = t;
-          curCost += d;
-          if (curCost < bestCost) { bestCost = curCost; best.set(o); }
-        }
+        hist[vIdx] = curCost;
       }
     }
 
     o.set(best);
+    rebuildPrefix(1);
 
-    const candK = Math.min(20, n - 1);
+    // --- Candidate-List Don't-Look Bits (DLB) Local Search + Guided Local Search (GLS) Clunker-Breaker ---
+    const candK = Math.min(26, n - 1);
     const posOf = new Int32Array(n);
     const rebuildPos = () => { for (let i = 0; i < n; i++) posOf[o[i]] = i; };
     const neighbors = Array.from({ length: n }, (_, u) => {
@@ -1217,47 +1679,707 @@ const DJMixCore = (() => {
       return idx.slice(0, candK);
     });
 
-    for (let pass = 0; pass < 3; pass++) {
-      let improved = false;
-      rebuildPos();
-      for (let i = 0; i < n - 1; i++) {
-        if (evalSwap(o, i, i + 1) < -1e-6) {
-          const t = o[i]; o[i] = o[i + 1]; o[i + 1] = t;
-          posOf[o[i]] = i; posOf[o[i + 1]] = i + 1;
-          improved = true;
+    function runDlbPolish(maxPasses) {
+      const dlb = new Uint8Array(n);
+      const wake = (p) => {
+        for (let k = Math.max(0, p - 2); k <= Math.min(n - 1, p + 2); k++) dlb[o[k]] = 0;
+      };
+      for (let pass = 0; pass < maxPasses; pass++) {
+        let improved = false;
+        rebuildPos();
+        for (let i = minPos; i < maxPos; i++) {
+          if (evalSwap(o, i, i + 1) < -1e-6) {
+            const t = o[i]; o[i] = o[i + 1]; o[i + 1] = t;
+            posOf[o[i]] = i; posOf[o[i + 1]] = i + 1;
+            rebuildPrefix(i);
+            wake(i);
+            improved = true;
+          }
         }
-      }
-      for (let i = 0; i < n - 1; i++) {
-        const u = o[i];
-        const cands = neighbors[u];
-        for (let c = 0; c < cands.length; c++) {
-          const j = posOf[cands[c]];
-          if (j === i + 1 || j === i) continue;
-          if (j > i + 1 && j - (i + 1) <= 16) {
-            if (evalReverse(o, i + 1, j) < -1e-6) {
-              applyReverse(o, i + 1, j);
-              rebuildPos();
-              improved = true;
+        for (let i = minPos; i < maxPos; i++) {
+          const u = o[i];
+          if (dlb[u]) continue;
+          let nodeImproved = false;
+          const cands = neighbors[u];
+          for (let c = 0; c < cands.length; c++) {
+            const j = posOf[cands[c]];
+            if (j < minPos || j > maxPos || j === i + 1 || j === i) continue;
+            if (j > i + 1 && j - (i + 1) <= 32) {
+              if (evalReverse(o, i + 1, j) < -1e-6) {
+                applyReverse(o, i + 1, j);
+                rebuildPrefix(i + 1);
+                rebuildPos();
+                wake(i + 1); wake(j);
+                improved = true; nodeImproved = true;
+                break;
+              }
+            }
+            if (j > i + 1 && evalSwap(o, i + 1, j) < -1e-6) {
+              const t = o[i + 1]; o[i + 1] = o[j]; o[j] = t;
+              posOf[o[i + 1]] = i + 1; posOf[o[j]] = j;
+              rebuildPrefix(i + 1);
+              wake(i + 1); wake(j);
+              improved = true; nodeImproved = true;
               break;
             }
+            const newPos = j > i ? i + 1 : i;
+            if (newPos >= minPos && newPos <= maxPos && newPos !== j && evalOrOpt(o, j, 1, newPos) < -1e-6) {
+              applyOrOpt(o, j, 1, newPos);
+              rebuildPrefix(Math.min(j, newPos));
+              rebuildPos();
+              wake(j); wake(newPos);
+              improved = true; nodeImproved = true;
+              break;
+            }
+            if (j + 1 <= maxPos && newPos >= minPos && newPos + 1 <= maxPos && newPos !== j && newPos !== j + 1) {
+              if (evalOrOpt(o, j, 2, newPos) < -1e-6) {
+                applyOrOpt(o, j, 2, newPos);
+                rebuildPrefix(Math.min(j, newPos));
+                rebuildPos();
+                wake(j); wake(newPos);
+                improved = true; nodeImproved = true;
+                break;
+              }
+            }
+            if (j + 2 <= maxPos && newPos >= minPos && newPos + 2 <= maxPos && (newPos < j || newPos > j + 2)) {
+              if (evalOrOpt(o, j, 3, newPos) < -1e-6) {
+                applyOrOpt(o, j, 3, newPos);
+                rebuildPrefix(Math.min(j, newPos));
+                rebuildPos();
+                wake(j); wake(newPos);
+                improved = true; nodeImproved = true;
+                break;
+              }
+            }
+            // Non-reversing 3-opt (contiguous block swap [i+1..j-1] <-> [j..end])
+            if (j > i + 2 && j - i <= 28) {
+              const endLim = Math.min(maxPos, j + 10);
+              const edgeBase = W[o[i] * n + o[j]] - W[o[i] * n + o[i + 1]] - W[o[j - 1] * n + o[j]];
+              const fastThresh = arcW > 0 ? 0.35 : 0.08;
+              let did3Opt = false;
+              for (let end = j + 1; end <= endLim; end++) {
+                let fastD = edgeBase + W[o[end] * n + o[i + 1]];
+                if (end < n - 1) fastD += W[o[j - 1] * n + o[end + 1]] - W[o[end] * n + o[end + 1]];
+                if (fastD < fastThresh && evalBlockSwap(o, i + 1, j - 1, end, -1e-6) < -1e-6) {
+                  applyBlockSwap(o, i + 1, j - 1, end);
+                  rebuildPrefix(i + 1);
+                  rebuildPos();
+                  wake(i + 1); wake(j); wake(end);
+                  improved = true; nodeImproved = true; did3Opt = true;
+                  break;
+                }
+              }
+              if (did3Opt) break;
+            }
           }
-          const newPos = j > i ? i + 1 : i;
-          if (newPos !== j && evalOrOpt(o, j, 1, newPos) < -1e-6) {
-            applyOrOpt(o, j, 1, newPos);
-            rebuildPos();
-            improved = true;
-            break;
+          if (!nodeImproved) dlb[u] = 1;
+        }
+        if (!improved) break;
+      }
+    }
+
+    runDlbPolish(pinEnds ? 2 : 5);
+    bestCost = fullCost(o);
+    best.set(o);
+
+    // Iterated Local Search (ILS) with orientation-preserving Double-Bridge 4-opt perturbation:
+    // escapes local optima that 2-opt/Or-opt cannot reach while preserving >95% of good directed edges.
+    if (!pinEnds && n >= 16 && steps >= 2000 && span >= 12) {
+      const ilsRounds = n <= 120 ? 5 : n <= 260 ? 3 : 2;
+      const buf = new Int32Array(n);
+      for (let r = 0; r < ilsRounds; r++) {
+        const badEdges = [];
+        for (let i = minPos; i < maxPos; i++) badEdges.push([W[o[i] * n + o[i + 1]], i]);
+        badEdges.sort((a, b) => b[0] - a[0]);
+        const cuts = new Set();
+        const topPool = Math.min(badEdges.length, 8);
+        if (topPool >= 2) {
+          cuts.add(badEdges[r % topPool][1]);
+          cuts.add(badEdges[(r + 1 + Math.floor(rnd() * (topPool - 1))) % topPool][1]);
+        }
+        let tries = 0;
+        while (cuts.size < 3 && tries++ < 40) {
+          const c = minPos + 1 + Math.floor(rnd() * (span - 3));
+          let tooClose = false;
+          for (const prev of cuts) if (Math.abs(prev - c) < 2) { tooClose = true; break; }
+          if (!tooClose) cuts.add(c);
+        }
+        if (cuts.size < 3) break;
+        const [c1, c2, c3] = [...cuts].sort((a, b) => a - b);
+        // Orientation-preserving 4-segment reconnection: [prefix][A][B][C][D][suffix] -> [prefix][A][C][B][D][suffix]
+        let wIdx = 0;
+        for (let k = 0; k <= c1; k++) buf[wIdx++] = o[k];
+        for (let k = c2 + 1; k <= c3; k++) buf[wIdx++] = o[k];
+        for (let k = c1 + 1; k <= c2; k++) buf[wIdx++] = o[k];
+        for (let k = c3 + 1; k < n; k++) buf[wIdx++] = o[k];
+        o.set(buf);
+        rebuildPrefix(1);
+        runDlbPolish(3);
+        const tc = fullCost(o);
+        if (tc < bestCost - 1e-6) {
+          bestCost = tc;
+          best.set(o);
+        } else {
+          o.set(best);
+          rebuildPrefix(1);
+        }
+      }
+    }
+
+    // Guided Local Search (GLS): penalize the worst "clunker" transitions to escape local traps
+    if (!pinEnds && n >= 16 && steps >= 2000 && span >= 10) {
+      const glsRounds = n <= 260 ? 2 : 1;
+      for (let g = 0; g < glsRounds; g++) {
+        const edges = [];
+        for (let i = minPos; i < maxPos; i++) {
+          const idx = o[i] * n + o[i + 1];
+          edges.push([W[idx], idx]);
+        }
+        edges.sort((a, b) => b[0] - a[0]);
+        const bumped = edges.slice(0, Math.min(4, edges.length));
+        if (!bumped.length || bumped[0][0] < 1.5) break;
+        const orig = bumped.map(([, idx]) => [idx, W[idx]]);
+        for (const [idx, val] of orig) W[idx] = val + 2.0;
+        rebuildPrefix(1);
+        runDlbPolish(2);
+        for (const [idx, val] of orig) W[idx] = val;
+        rebuildPrefix(1);
+        runDlbPolish(2);
+        const tc = fullCost(o);
+        if (tc < bestCost - 1e-6) {
+          bestCost = tc;
+          best.set(o);
+        } else {
+          o.set(best);
+          rebuildPrefix(1);
+        }
+      }
+    }
+
+    // Targeted SISRs Ruin-and-Recreate with Regret-2 insertion around worst defects
+    const hasWindowDefect = (arr) => {
+      for (let i = 0; i < n - 1; i++) {
+        const u = arr[i], v = arr[i + 1];
+        const { pct, mult } = bpmDiffPct(tracks[u].bpm, tracks[v].bpm);
+        if ((pct != null && pct > 0.06) || mult !== 1) return true;
+        if (tracks[u].cam && tracks[v].cam && offWheel(tracks[u].cam, tracks[v].cam)) return true;
+        if (R[u * n + v] >= 2.1) return true;
+        if (i + 2 < n && R[u * n + arr[i + 2]] >= 2.1) return true;
+      }
+      return false;
+    };
+
+    if (n >= 14 && steps >= 2000 && span >= 10 && (!pinEnds || hasWindowDefect(o))) {
+      const sisrRounds = pinEnds ? 1 : (n <= 120 ? 4 : n <= 260 ? 3 : 2);
+      for (let sr = 0; sr < sisrRounds; sr++) {
+        const edgeScores = [];
+        for (let i = minPos; i < maxPos; i++) {
+          const u = o[i], v = o[i + 1];
+          let sc = W[u * n + v] + R[u * n + v];
+          if (i + 2 <= maxPos) sc += 0.5 * R[u * n + o[i + 2]];
+          edgeScores.push([sc, i]);
+        }
+        edgeScores.sort((a, b) => b[0] - a[0]);
+        if (!edgeScores.length || edgeScores[0][0] < 1.2) break;
+
+        const removedSet = new Uint8Array(n);
+        const removed = [];
+        const targetRuin = Math.min(Math.max(4, Math.floor(span * 0.14)), 14);
+        const seedIdx = edgeScores[sr % Math.min(4, edgeScores.length)][1];
+        const seedPos = Math.max(minPos, Math.min(maxPos, seedIdx));
+        const strLen = Math.min(targetRuin, Math.max(3, Math.floor(targetRuin * 0.6)));
+        const sStart = Math.max(minPos, Math.min(maxPos - strLen + 1, seedPos - Math.floor(strLen / 2)));
+        for (let p = sStart; p < sStart + strLen; p++) {
+          removedSet[o[p]] = 1;
+          removed.push(o[p]);
+        }
+        for (let e = 0; e < edgeScores.length && removed.length < targetRuin; e++) {
+          const p = edgeScores[e][1] + (rnd() < 0.5 ? 0 : 1);
+          if (p >= minPos && p <= maxPos && !removedSet[o[p]]) {
+            removedSet[o[p]] = 1;
+            removed.push(o[p]);
           }
+        }
+        if (removed.length < 2) break;
+
+        const partial = [];
+        for (let i = 0; i < n; i++) if (!removedSet[o[i]]) partial.push(o[i]);
+
+        const insDelta = (seq, pos, u) => {
+          const mLen = seq.length;
+          let d = 0;
+          if (pos > 0 && pos < mLen) d -= W[seq[pos - 1] * n + seq[pos]];
+          if (pos > 0) d += W[seq[pos - 1] * n + u];
+          if (pos < mLen) d += W[u * n + seq[pos]];
+          if (arcW > 0) d += arcMat[u * n + Math.min(n - 1, pos)];
+          for (let dist = 1; dist <= K; dist++) {
+            if (pos - dist >= 0) {
+              const r = R[seq[pos - dist] * n + u];
+              if (r) d += r * repDecay[dist];
+            }
+            if (pos + dist - 1 < mLen) {
+              const r = R[u * n + seq[pos + dist - 1]];
+              if (r) d += r * repDecay[dist];
+            }
+          }
+          return d;
+        };
+
+        // Regret-2 greedy reinsertion
+        const pool = removed.slice();
+        while (pool.length > 0) {
+          const insLo = pinEnds ? 1 : 0;
+          const insHi = pinEnds ? partial.length - 1 : partial.length;
+          let pickIdx = 0, pickPos = insLo, bestRegret = -Infinity, pickBestC = Infinity;
+          for (let pi = 0; pi < pool.length; pi++) {
+            const u = pool[pi];
+            let b1 = Infinity, b2 = Infinity, p1 = insLo;
+            for (let pos = insLo; pos <= insHi; pos++) {
+              const c = insDelta(partial, pos, u);
+              if (c < b1) { b2 = b1; b1 = c; p1 = pos; }
+              else if (c < b2) { b2 = c; }
+            }
+            const regret = (b2 < Infinity ? b2 - b1 : 0);
+            if (regret > bestRegret + 1e-9 || (Math.abs(regret - bestRegret) <= 1e-9 && b1 < pickBestC)) {
+              bestRegret = regret; pickIdx = pi; pickPos = p1; pickBestC = b1;
+            }
+          }
+          partial.splice(pickPos, 0, pool[pickIdx]);
+          pool.splice(pickIdx, 1);
+        }
+
+        for (let i = 0; i < n; i++) o[i] = partial[i];
+        rebuildPrefix(1);
+        runDlbPolish(pinEnds ? 2 : 3);
+        const tc = fullCost(o);
+        if (tc < bestCost - 1e-6) {
+          bestCost = tc;
+          best.set(o);
+        } else {
+          o.set(best);
+          rebuildPrefix(1);
+        }
+      }
+    }
+
+    // Orientation check: if an isolated BPM-outlier stub (>12% cliff) sits at the opening
+    // while the tail is smooth, flip to the clean-opening orientation and re-polish directed edges.
+    if (!pinEnds && startNode == null && n >= 12 && effectivePreset !== "warmup" && effectivePreset !== "cooldown") {
+      const hasCliff = (arr, lo, hi) => {
+        for (let i = Math.max(1, lo); i <= Math.min(n - 1, hi); i++) {
+          const { pct } = bpmDiffPct(tracks[arr[i - 1]].bpm, tracks[arr[i]].bpm);
+          if (pct != null && pct > 0.12) return true;
+        }
+        return false;
+      };
+      if (hasCliff(best, 1, 4) && !hasCliff(best, n - 4, n - 1)) {
+        const revCand = Int32Array.from(best).reverse();
+        o.set(revCand);
+        rebuildPrefix(1);
+        runDlbPolish(3);
+        const revCost = fullCost(o);
+        if (!hasCliff(o, 1, 4) && revCost <= bestCost * 1.03 + 1.5) {
+          best.set(o);
+          bestCost = revCost;
+        }
+      }
+    }
+
+    return Array.from(best);
+  }
+
+  // Fast, non-destructive local artist/title collision repair: eliminates remaining back-to-back
+  // or A-B-A ping-pong repeats via nearby swaps that never introduce new >6% BPM or off-wheel clashes.
+  async function repairArtistCollisions(tracks, arr, dna, weights, opts = {}) {
+    const len = arr.length;
+    if (len < 6) return arr;
+    const pinEdgeCount = opts.pinEdgeCount || 0;
+    const loBound = pinEdgeCount;
+    const hiBound = len - 1 - pinEdgeCount;
+    if (hiBound - loBound < 4) return arr;
+
+    const titles = tracks.map(baseTitle);
+    const artists = tracks.map(trackArtistKeys);
+    const energies = tracks.map(dancefloorEnergy);
+    const out = arr.slice();
+
+    const sameArtist = artists[arr[0]].some(id => arr.every(i => artists[i].includes(id)));
+    const titleSet = new Set(arr.map(i => titles[i]).filter(Boolean));
+    if (sameArtist && (titleSet.size === len || titleSet.size <= 1)) return arr;
+
+    const posOf = new Map();
+    for (let i = 0; i < len; i++) posOf.set(out[i], i);
+    const bpmSorted = out.slice().sort((a, b) => (validBpm(tracks[a].bpm) ? tracks[a].bpm : 110) - (validBpm(tracks[b].bpm) ? tracks[b].bpm : 110));
+    const bpmRankOf = new Map();
+    for (let i = 0; i < bpmSorted.length; i++) bpmRankOf.set(bpmSorted[i], i);
+
+    const pairRepVal = (u, v, dist) => {
+      const w = dist === 1 ? 1.0 : 0.72;
+      if (titles[u] && titles[u] === titles[v]) return 5.8 * w;
+      if (hasArtistOverlap(artists[u], artists[v])) return 4.2 * w;
+      return 0;
+    };
+
+    const repScore = (pos) => {
+      const u = out[pos];
+      let s = 0;
+      for (const d of [-2, -1, 1, 2]) {
+        const q = pos + d;
+        if (q < 0 || q >= len) continue;
+        s += pairRepVal(u, out[q], Math.abs(d));
+      }
+      return s;
+    };
+
+    const edgeInfo = (u, v) => {
+      const a = tracks[u], b = tracks[v];
+      const ea = energies[u], eb = energies[v];
+      const eDelta = (ea != null && eb != null) ? (eb - ea) : 0;
+      const { pct, mult } = bpmDiffPct(a.bpm, b.bpm);
+      return {
+        cost: transitionCost(a, b, eDelta, weights),
+        badBpm: pct != null && pct > 0.06 ? 1 : 0,
+        offKey: a.cam && b.cam && offWheel(a.cam, b.cam) ? 1 : 0,
+        half: mult !== 1 ? 1 : 0,
+      };
+    };
+
+    const localStats = (p1, p2) => {
+      const touched = new Set();
+      for (const p of [p1, p2]) {
+        if (p > 0) touched.add(p - 1);
+        if (p < len - 1) touched.add(p);
+      }
+      let cost = 0, badBpm = 0, offKey = 0, half = 0;
+      for (const e of touched) {
+        const info = edgeInfo(out[e], out[e + 1]);
+        cost += info.cost; badBpm += info.badBpm; offKey += info.offKey; half += info.half;
+      }
+      // Sum unique (a, b) pairs with 1 <= b - a <= 2 touching {p1, p2}
+      let rep = 0;
+      const seenPair = new Set();
+      for (const p of [p1, p2]) {
+        for (const d of [-2, -1, 1, 2]) {
+          const q = p + d;
+          if (q < 0 || q >= len) continue;
+          const a = p < q ? p : q, b = p < q ? q : p;
+          const key = a * len + b;
+          if (seenPair.has(key)) continue;
+          seenPair.add(key);
+          rep += pairRepVal(out[a], out[b], b - a);
+        }
+      }
+      return { cost, badBpm, offKey, half, rep };
+    };
+
+    const gatherCandidates = (p) => {
+      const cands = [];
+      if (len <= 160) {
+        for (let j = loBound; j <= hiBound; j++) {
+          if (Math.abs(j - p) > 1) cands.push(j);
+        }
+        return cands;
+      }
+      const seen = new Set();
+      const addJ = (j) => {
+        if (j >= loBound && j <= hiBound && Math.abs(j - p) > 1 && !seen.has(j)) {
+          seen.add(j);
+          cands.push(j);
+        }
+      };
+      const lo = Math.max(loBound, p - 40);
+      const hi = Math.min(hiBound, p + 40);
+      for (let j = lo; j <= hi; j++) addJ(j);
+      const rk = bpmRankOf.get(out[p]);
+      if (rk != null) {
+        const bLo = Math.max(0, rk - 52);
+        const bHi = Math.min(bpmSorted.length - 1, rk + 52);
+        for (let r = bLo; r <= bHi; r++) {
+          const j = posOf.get(bpmSorted[r]);
+          if (j != null) addJ(j);
+        }
+      }
+      return cands;
+    };
+
+    for (let pass = 0; pass < 4; pass++) {
+      let changed = false;
+      for (let i = Math.max(1, loBound); i <= hiBound; i++) {
+        if (i % 64 === 0) await new Promise(resolve => setTimeout(resolve, 0));
+        const u = out[i], prev = out[i - 1];
+        const isTwin = !!(titles[u] && titles[u] === titles[prev]);
+        const isArtAdj = hasArtistOverlap(artists[u], artists[prev]);
+        const isArt2 = i >= 2 && hasArtistOverlap(artists[u], artists[out[i - 2]]);
+        if (!isTwin && (sameArtist || (!isArtAdj && !isArt2))) continue;
+
+        const maxCostSlip = isTwin ? 2.4 : (isArtAdj ? 2.1 : 1.75);
+        const movePositions = [];
+        if (i >= loBound && i <= hiBound) movePositions.push(i);
+        if (i - 1 >= loBound && i - 1 <= hiBound) movePositions.push(i - 1);
+        if (isArt2 && i - 2 >= loBound && i - 2 <= hiBound) movePositions.push(i - 2);
+
+        let bestP = -1, bestJ = -1, bestGain = 0;
+        for (const p of movePositions) {
+          const cands = gatherCandidates(p);
+          for (let ci = 0; ci < cands.length; ci++) {
+            const j = cands[ci];
+            const before = localStats(p, j);
+            const tmp = out[p]; out[p] = out[j]; out[j] = tmp;
+            const after = localStats(p, j);
+            out[j] = out[p]; out[p] = tmp;
+            if (after.badBpm > before.badBpm || after.offKey > before.offKey || after.half > before.half) continue;
+            const repDrop = before.rep - after.rep;
+            const costDelta = after.cost - before.cost;
+            if (repDrop > 0.4 && costDelta <= maxCostSlip) {
+              const gain = repDrop - costDelta;
+              if (gain > bestGain) { bestGain = gain; bestP = p; bestJ = j; }
+            }
+          }
+        }
+        if (bestJ !== -1) {
+          const u1 = out[bestP], u2 = out[bestJ];
+          out[bestP] = u2; out[bestJ] = u1;
+          posOf.set(u2, bestP); posOf.set(u1, bestJ);
+          changed = true;
+          continue;
+        }
+        // Fallback: 1-track relocation (Or-opt(1)) when a symmetric swap is over-constrained
+        let bestMoveP = -1, bestMoveTo = -1, bestMoveGain = 0;
+        for (const p of movePositions) {
+          const trackU = out[p];
+          const oldRep = repScore(p);
+          if (oldRep <= 0) continue;
+          const prevRem = p > 0 ? edgeInfo(out[p - 1], trackU) : { cost: 0, badBpm: 0, offKey: 0, half: 0 };
+          const nextRem = p < len - 1 ? edgeInfo(trackU, out[p + 1]) : { cost: 0, badBpm: 0, offKey: 0, half: 0 };
+          const bridgeAdd = (p > 0 && p < len - 1) ? edgeInfo(out[p - 1], out[p + 1]) : { cost: 0, badBpm: 0, offKey: 0, half: 0 };
+          const cands = gatherCandidates(p);
+          for (let ci = 0; ci < cands.length; ci++) {
+            const ins = cands[ci];
+            if (Math.abs(ins - p) <= 2) continue;
+            const leftIdx = ins > 0 ? (ins - 1 === p ? p - 1 : ins - 1) : -1;
+            const rightIdx = ins === p ? p + 1 : ins;
+            if (leftIdx === p || rightIdx === p || rightIdx >= len) continue;
+            let newRep = 0;
+            for (const q of [leftIdx - 1, leftIdx, rightIdx, rightIdx + 1]) {
+              if (q < 0 || q >= len || q === p) continue;
+              const dist = (q === leftIdx || q === rightIdx) ? 1 : 2;
+              newRep += pairRepVal(trackU, out[q], dist);
+            }
+            if (newRep >= oldRep - 0.4) continue;
+            const splitRem = leftIdx >= 0 ? edgeInfo(out[leftIdx], out[rightIdx]) : { cost: 0, badBpm: 0, offKey: 0, half: 0 };
+            const insLeft = leftIdx >= 0 ? edgeInfo(out[leftIdx], trackU) : { cost: 0, badBpm: 0, offKey: 0, half: 0 };
+            const insRight = edgeInfo(trackU, out[rightIdx]);
+            const badBpmDelta = (bridgeAdd.badBpm + insLeft.badBpm + insRight.badBpm) - (prevRem.badBpm + nextRem.badBpm + splitRem.badBpm);
+            const offKeyDelta = (bridgeAdd.offKey + insLeft.offKey + insRight.offKey) - (prevRem.offKey + nextRem.offKey + splitRem.offKey);
+            const halfDelta = (bridgeAdd.half + insLeft.half + insRight.half) - (prevRem.half + nextRem.half + splitRem.half);
+            if (badBpmDelta > 0 || offKeyDelta > 0 || halfDelta > 0) continue;
+            const costDelta = (bridgeAdd.cost + insLeft.cost + insRight.cost) - (prevRem.cost + nextRem.cost + splitRem.cost);
+            if (costDelta <= maxCostSlip) {
+              const gain = (oldRep - newRep) - costDelta;
+              if (gain > bestMoveGain) { bestMoveGain = gain; bestMoveP = p; bestMoveTo = ins; }
+            }
+          }
+        }
+        if (bestMoveP !== -1) {
+          const [moved] = out.splice(bestMoveP, 1);
+          const targetIdx = bestMoveTo > bestMoveP ? bestMoveTo - 1 : bestMoveTo;
+          out.splice(targetIdx, 0, moved);
+          const loUp = Math.min(bestMoveP, targetIdx), hiUp = Math.max(bestMoveP, targetIdx);
+          for (let k = loUp; k <= hiUp; k++) posOf.set(out[k], k);
+          changed = true;
+        }
+      }
+      if (!changed) break;
+    }
+    return out;
+  }
+
+  // Global sparse candidate-list local search for large (>450) playlists:
+  // eliminates cross-bucket border suboptimality in O(m * k) time without an O(m^2) matrix.
+  async function globalSparsePolish(tracks, arr, dna, weights, opts = {}) {
+    const len = arr.length;
+    if (len < 16) return arr;
+    const pinEdgeCount = opts.pinEdgeCount || 0;
+    const loBound = pinEdgeCount;
+    const hiBound = len - 1 - pinEdgeCount;
+    if (hiBound - loBound < 6) return arr;
+
+    const out = arr.slice();
+    const energies = tracks.map(dancefloorEnergy);
+    const titles = tracks.map(baseTitle);
+    const artists = tracks.map(trackArtistKeys);
+    const vibeW = opts.groupByVibe ? 0.32 : 0;
+    const vibes = vibeW > 0 ? tracks.map(classifyTrackVibe) : null;
+    const rankById = opts.rankById || null;
+    const targets = opts.targets || null;
+    const arcW = (rankById && targets && opts.arcW > 0) ? opts.arcW : 0;
+
+    const adj = await buildSparseNeighbors(tracks, out, dna, weights, 24, { groupByVibe: !!opts.groupByVibe });
+    const posOf = new Map();
+    for (let i = 0; i < len; i++) posOf.set(out[i], i);
+    const globalAdj = new Map();
+    for (let li = 0; li < len; li++) {
+      globalAdj.set(out[li], adj[li].map(([, v]) => out[v]));
+    }
+
+    const pairRep = (u, v, dist) => {
+      const w = dist === 1 ? 1.0 : 0.72;
+      if (titles[u] && titles[u] === titles[v]) return 5.8 * w;
+      if (hasArtistOverlap(artists[u], artists[v])) return 4.2 * w;
+      return 0;
+    };
+
+    const arcCostAt = (u, pos) => {
+      if (arcW <= 0) return 0;
+      const r = rankById.get(u);
+      if (r == null) return 0;
+      const diff = Math.abs(r - targets[pos]);
+      if (diff <= 0.12) return 0;
+      const ex = diff - 0.12;
+      return Math.min(0.95, arcW * (ex * ex * 3.5 + 0.45 * ex));
+    };
+
+    const edgeInfo = (u, v) => {
+      const a = tracks[u], b = tracks[v];
+      const ea = energies[u], eb = energies[v];
+      const eDelta = (ea != null && eb != null) ? (eb - ea) : 0;
+      const { pct, mult } = bpmDiffPct(a.bpm, b.bpm);
+      const vc = vibeW > 0 ? vibeW * vibeClusterCost(vibes[u], vibes[v]) : 0;
+      return {
+        cost: transitionCost(a, b, eDelta, weights) + vc + pairRep(u, v, 1),
+        badBpm: pct != null && pct > 0.06 ? 1 : 0,
+        offKey: a.cam && b.cam && offWheel(a.cam, b.cam) ? 1 : 0,
+        half: mult !== 1 ? 1 : 0,
+      };
+    };
+
+    const d2RepAt = (p1, p2) => {
+      let s = 0;
+      const seen = new Set();
+      for (const p of [p1, p2]) {
+        for (const d of [-2, 2]) {
+          const q = p + d;
+          if (q < 0 || q >= len) continue;
+          const a = p < q ? p : q, b = p < q ? q : p;
+          const key = a * len + b;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          s += pairRep(out[a], out[b], 2);
+        }
+      }
+      return s;
+    };
+
+    const swapEval = (p1, p2) => {
+      const touched = new Set();
+      for (const p of [p1, p2]) {
+        if (p > 0) touched.add(p - 1);
+        if (p < len - 1) touched.add(p);
+      }
+      let bC = d2RepAt(p1, p2) + arcCostAt(out[p1], p1) + arcCostAt(out[p2], p2);
+      let bBpm = 0, bKey = 0, bHalf = 0;
+      for (const e of touched) {
+        const inf = edgeInfo(out[e], out[e + 1]);
+        bC += inf.cost; bBpm += inf.badBpm; bKey += inf.offKey; bHalf += inf.half;
+      }
+      const tmp = out[p1]; out[p1] = out[p2]; out[p2] = tmp;
+      let aC = d2RepAt(p1, p2) + arcCostAt(out[p1], p1) + arcCostAt(out[p2], p2);
+      let aBpm = 0, aKey = 0, aHalf = 0;
+      for (const e of touched) {
+        const inf = edgeInfo(out[e], out[e + 1]);
+        aC += inf.cost; aBpm += inf.badBpm; aKey += inf.offKey; aHalf += inf.half;
+      }
+      out[p2] = out[p1]; out[p1] = tmp;
+      if (aBpm > bBpm || aKey > bKey || aHalf > bHalf) return 0;
+      return aC - bC;
+    };
+
+    // Candidate-driven Or-opt(1): move track at `from` to right after `afterPos` (so new edge is out[afterPos] -> out[from])
+    const relocateEval = (from, afterPos) => {
+      if (from < loBound || from > hiBound || afterPos < loBound - 1 || afterPos >= hiBound) return 0;
+      if (from === afterPos || from === afterPos + 1) return 0;
+      const u = out[from];
+      const prevRem = from > 0 ? edgeInfo(out[from - 1], u) : { cost: 0, badBpm: 0, offKey: 0, half: 0 };
+      const nextRem = from < len - 1 ? edgeInfo(u, out[from + 1]) : { cost: 0, badBpm: 0, offKey: 0, half: 0 };
+      const bridgeAdd = (from > 0 && from < len - 1) ? edgeInfo(out[from - 1], out[from + 1]) : { cost: 0, badBpm: 0, offKey: 0, half: 0 };
+      const splitRem = edgeInfo(out[afterPos], out[afterPos + 1]);
+      const insLeft = edgeInfo(out[afterPos], u);
+      const insRight = edgeInfo(u, out[afterPos + 1]);
+
+      const badBpmD = (bridgeAdd.badBpm + insLeft.badBpm + insRight.badBpm) - (prevRem.badBpm + nextRem.badBpm + splitRem.badBpm);
+      const offKeyD = (bridgeAdd.offKey + insLeft.offKey + insRight.offKey) - (prevRem.offKey + nextRem.offKey + splitRem.offKey);
+      const halfD = (bridgeAdd.half + insLeft.half + insRight.half) - (prevRem.half + nextRem.half + splitRem.half);
+      if (badBpmD > 0 || offKeyD > 0 || halfD > 0) return 0;
+
+      let d = (bridgeAdd.cost + insLeft.cost + insRight.cost) - (prevRem.cost + nextRem.cost + splitRem.cost);
+      // Local d=2 repeat delta
+      if (from >= 2) d -= pairRep(out[from - 2], u, 2);
+      if (from + 2 < len) d -= pairRep(u, out[from + 2], 2);
+      if (from > 0 && from + 2 < len) d += pairRep(out[from - 1], out[from + 2], 2);
+      if (from >= 2 && from + 1 < len) d += pairRep(out[from - 2], out[from + 1], 2);
+      if (afterPos >= 1) d += pairRep(out[afterPos - 1], u, 2) - pairRep(out[afterPos - 1], out[afterPos + 1], 2);
+      if (afterPos + 2 < len) d += pairRep(u, out[afterPos + 2], 2) - pairRep(out[afterPos], out[afterPos + 2], 2);
+      if (arcW > 0) {
+        const newPos = from < afterPos ? afterPos : afterPos + 1;
+        d += arcCostAt(u, newPos) - arcCostAt(u, from);
+      }
+      return d;
+    };
+
+    for (let pass = 0; pass < 2; pass++) {
+      let improved = false;
+      for (let i = Math.max(0, loBound - 1); i < hiBound; i++) {
+        if (i && i % 128 === 0) await new Promise(resolve => setTimeout(resolve, 0));
+        const curEdge = edgeInfo(out[i], out[i + 1]);
+        if (curEdge.cost < 0.45 && curEdge.badBpm === 0 && curEdge.offKey === 0 && curEdge.half === 0) continue;
+        const cands = globalAdj.get(out[i]);
+        if (!cands) continue;
+        let bestType = 0, bestJ = -1, bestDelta = -1e-4;
+        for (let c = 0; c < cands.length; c++) {
+          const j = posOf.get(cands[c]);
+          if (j == null || j < loBound || j > hiBound || j === i || j === i + 1) continue;
+          if (i + 1 >= loBound && i + 1 <= hiBound) {
+            const ds = swapEval(i + 1, j);
+            if (ds < bestDelta) { bestDelta = ds; bestJ = j; bestType = 1; }
+          }
+          const dr = relocateEval(j, i);
+          if (dr < bestDelta) { bestDelta = dr; bestJ = j; bestType = 2; }
+        }
+        if (bestType === 1) {
+          const u1 = out[i + 1], u2 = out[bestJ];
+          out[i + 1] = u2; out[bestJ] = u1;
+          posOf.set(u2, i + 1); posOf.set(u1, bestJ);
+          improved = true;
+        } else if (bestType === 2) {
+          const [moved] = out.splice(bestJ, 1);
+          const targetIdx = bestJ < i ? i : i + 1;
+          out.splice(targetIdx, 0, moved);
+          const loUp = Math.min(bestJ, targetIdx), hiUp = Math.max(bestJ, targetIdx);
+          for (let k = loUp; k <= hiUp; k++) posOf.set(out[k], k);
+          improved = true;
         }
       }
       if (!improved) break;
     }
+    return out;
+  }
 
-    return Array.from(o);
+  function isBetterMixReport(a, b) {
+    if (a.fluidityScore !== b.fluidityScore) return a.fluidityScore > b.fluidityScore;
+    const aHard = (a.badBpmJumps || 0) + (a.off || 0);
+    const bHard = (b.badBpmJumps || 0) + (b.off || 0);
+    if (aHard !== bHard) return aHard < bHard;
+    if (a.badBpmJumps !== b.badBpmJumps) return a.badBpmJumps < b.badBpmJumps;
+    if ((a.off || 0) !== (b.off || 0)) return (a.off || 0) < (b.off || 0);
+    if (a.twins !== b.twins) return a.twins < b.twins;
+    if (a.artistPingPongs !== b.artistPingPongs) return a.artistPingPongs < b.artistPingPongs;
+    if (a.arcFit != null && b.arcFit != null && a.arcFit !== b.arcFit) return a.arcFit > b.arcFit;
+    return a.totalTransitionCost < b.totalTransitionCost;
   }
 
   // Public optimizer: enforces strict quarantine of unmixable tracks at the end
-  // and partitions huge playlists (>450 tracks) into bounded arc-aligned sections.
+  // and scales seamlessly from small (<=50) to huge (500-5,000+) playlists via
+  // sparse k-NN + BPM-corridor-first partitioning + Portal Boundary Stitching + POPMUSIC overlapping windows.
   async function order(tracks, opts = {}) {
     const n = tracks.length;
     const mixIndices = [];
@@ -1271,55 +2393,197 @@ const DJMixCore = (() => {
     const m = mixIndices.length;
     if (m < 3) return mixIndices.concat(unmixIndices);
 
+    const { preset = "auto", seed = 1 } = opts;
+    const mixTracks = mixIndices.map((i) => tracks[i]);
+    const dna = opts.dna || analyzePlaylist(mixTracks);
+    const weights = PROFILE_WEIGHTS[dna.mixProfile] || PROFILE_WEIGHTS.balanced;
+
     const MAX_SECTION = 450;
     if (m <= MAX_SECTION) {
-      const sub = mixIndices.map((i) => tracks[i]);
-      const local = await orderSection(sub, opts);
-      return local.map((li) => mixIndices[li]).concat(unmixIndices);
+      const local = await orderSection(mixTracks, { ...opts, dna });
+      let out = await repairArtistCollisions(tracks, local.map((li) => mixIndices[li]), dna, weights);
+      if (preset === "auto") {
+        const candFull = out.concat(unmixIndices);
+        const inputFull = mixIndices.concat(unmixIndices);
+        const candRep = check(tracks, candFull, { dna });
+        const inputRep = check(tracks, inputFull, { dna });
+        if (!isBetterMixReport(candRep, inputRep)) {
+          const polishSteps = opts.steps != null ? Math.min(12000, opts.steps) : Math.min(25000, m * 250);
+          const polishedLocal = await orderSection(mixTracks, {
+            ...opts,
+            dna,
+            steps: polishSteps,
+            initOrder: Array.from({ length: m }, (_, i) => i),
+            seed: seed + 997,
+          });
+          const polishedOut = await repairArtistCollisions(tracks, polishedLocal.map((li) => mixIndices[li]), dna, weights);
+          const polishedFull = polishedOut.concat(unmixIndices);
+          const polishedRep = check(tracks, polishedFull, { dna });
+          let bestFull = isBetterMixReport(candRep, inputRep) ? candFull : inputFull;
+          let bestRep = isBetterMixReport(candRep, inputRep) ? candRep : inputRep;
+          if (isBetterMixReport(polishedRep, bestRep)) bestFull = polishedFull;
+          return bestFull;
+        }
+      }
+      return out.concat(unmixIndices);
     }
 
-    // Bounded sections for very large playlists: allocate tracks by the global energy arc.
-    const { preset = "auto", seed = 1 } = opts;
-    const dna = opts.dna || analyzePlaylist(mixIndices.map((i) => tracks[i]));
     const autoResolved = dna.recommendedPreset === "journey" ? "auto" : dna.recommendedPreset;
     const effectivePreset = preset === "auto" ? autoResolved : preset;
-    const numSec = Math.ceil(m / 240);
+    const anchorEnds = (preset === "peak" || preset === "chill") && mixTracks.filter(t => dancefloorEnergy(t) != null).length >= 3;
+    const numSec = Math.ceil(m / 220) + (anchorEnds ? 2 : 0);
     const secTargets = Array.from({ length: numSec }, (_, s) => target((s + 0.5) / numSec, m, effectivePreset));
-    const secOrderByEnergy = Array.from({ length: numSec }, (_, s) => s)
-      .sort((a, b) => secTargets[a] - secTargets[b]);
-
-    const measured = [];
-    const unmeasured = [];
-    for (const idx of mixIndices) {
-      const e = dancefloorEnergy(tracks[idx]);
-      if (e != null) measured.push([e, idx]);
-      else unmeasured.push(idx);
-    }
-    measured.sort((a, b) => a[0] - b[0]);
 
     const buckets = Array.from({ length: numSec }, () => []);
-    const baseSize = Math.floor(measured.length / numSec);
-    const rem = measured.length % numSec;
-    let cursor = 0;
-    for (let k = 0; k < numSec; k++) {
-      const s = secOrderByEnergy[k];
-      const take = baseSize + (k < rem ? 1 : 0);
-      for (let j = 0; j < take; j++) buckets[s].push(measured[cursor++][1]);
-    }
-    for (let i = 0; i < unmeasured.length; i++) {
-      buckets[i % numSec].push(unmeasured[i]);
+
+    // Allocate tracks to positions on the full energy curve, then optimize
+    // transitions within each section using global ranks and global targets.
+    const ranks = energyRank(mixTracks);
+    const rankById = new Map(mixIndices.map((id, i) => [id, ranks[i]]));
+    const globalArc = preset !== "auto" && ranks.filter(num).length >= 3;
+    const targets = mixIndices.map((_, i) => target(i / (m - 1), m, effectivePreset));
+    const hasRanks = ranks.filter(num).length >= 3;
+    let anchorPin = 0;
+    if (globalArc) {
+      // A narrow target (Chill) should distribute the extremes across the
+      // set instead of stretching a tiny oscillation into a full energy ramp.
+      const slots = targets.map((_, i) => i);
+      if (preset === "chill") slots.sort((a,b) => (a % 12) - (b % 12) || a - b);
+      else slots.sort((a, b) => targets[a] - targets[b]);
+      const sorted = mixIndices.filter(id => rankById.get(id) != null).sort((a, b) => rankById.get(a) - rankById.get(b));
+      const unknown = mixIndices.filter(id => rankById.get(id) == null);
+      // Peak and Chill have many more low-energy tracks than low-energy
+      // slots. Give the opening and closing their own short sections.
+      const cap = anchorEnds ? Math.min(48, Math.floor(sorted.length / 6)) : 0;
+      anchorPin = cap;
+      if (cap) {
+        for (const [bucket, aim] of [[buckets[0], targets[0]], [buckets[numSec - 1], targets[m - 1]]]) {
+          const start = clip(Math.round(aim * sorted.length - cap / 2), 0, sorted.length - cap);
+          bucket.push(...sorted.splice(start, cap));
+        }
+      }
+      const middle = slots.filter(pos => pos >= cap && pos < m - cap);
+      let k = 0, u = 0;
+      for (let i = 0; i < middle.length; i++) {
+        const id = Math.floor((i + 1) * unknown.length / middle.length) > u ? unknown[u++] : sorted[k++];
+        const section = Math.floor((middle[i] - cap) * (numSec - (cap ? 2 : 0)) / middle.length);
+        buckets[section + (cap ? 1 : 0)].push(id);
+      }
+    } else if (effectivePreset === "warmup" || effectivePreset === "cooldown") {
+      // Explicit monotonic energy arcs: allocate by global energy while preserving BPM locality inside each bucket
+      const secOrderByEnergy = Array.from({ length: numSec }, (_, s) => s)
+        .sort((a, b) => secTargets[a] - secTargets[b]);
+      const measured = [];
+      const unmeasured = [];
+      for (const idx of mixIndices) {
+        const e = dancefloorEnergy(tracks[idx]);
+        if (e != null) measured.push([e, idx]);
+        else unmeasured.push(idx);
+      }
+      measured.sort((a, b) => a[0] - b[0]);
+      const baseSize = Math.floor(measured.length / numSec);
+      const rem = measured.length % numSec;
+      let cursor = 0;
+      for (let k = 0; k < numSec; k++) {
+        const s = secOrderByEnergy[k];
+        const take = baseSize + (k < rem ? 1 : 0);
+        for (let j = 0; j < take; j++) buckets[s].push(measured[cursor++][1]);
+      }
+      for (let i = 0; i < unmeasured.length; i++) buckets[i % numSec].push(unmeasured[i]);
+    } else {
+      // Contiguous raw-BPM corridor slices with soft vibe & groove tie-breaking (prevents orphan cliffs)
+      const localToGlobal = mixIndices;
+      const localVibeObjs = opts.groupByVibe ? localToGlobal.map((gi) => classifyTrackVibe(tracks[gi])) : null;
+      const laneRank = { beatless: 0, live_organic: 1, urban_rhythmic: 2, pop_club: 3, club_quantized: 4, bass_fast: 5 };
+      const vibeOrder = { chill: 0, acoustic: 1, rnb: 2, hiphop: 3, latin: 4, pop: 5, rock: 6, house: 7, techno: 8, dnb: 9 };
+      const sortedLocal = Array.from({ length: m }, (_, li) => li).sort((a, b) => {
+        const ta = tracks[localToGlobal[a]], tb = tracks[localToGlobal[b]];
+        const fa = validBpm(ta.bpm) ? ta.bpm : 110;
+        const fb = validBpm(tb.bpm) ? tb.bpm : 110;
+        if (Math.abs(fa - fb) > 2.5) return fa - fb;
+        if (localVibeObjs) {
+          const va = vibeOrder[localVibeObjs[a]?.top || "pop"] ?? 5;
+          const vb = vibeOrder[localVibeObjs[b]?.top || "pop"] ?? 5;
+          if (va !== vb) return va - vb;
+        }
+        const ga = laneRank[grooveFamily(ta)] ?? 3, gb = laneRank[grooveFamily(tb)] ?? 3;
+        if (ga !== gb) return ga - gb;
+        return fa - fb;
+      });
+      const rawBuckets = [];
+      const baseSz = Math.floor(m / numSec);
+      const remSz = m % numSec;
+      let cursor = 0;
+      for (let s = 0; s < numSec; s++) {
+        const take = baseSz + (s < remSz ? 1 : 0);
+        const bkt = [];
+        for (let j = 0; j < take && cursor < m; j++) bkt.push(localToGlobal[sortedLocal[cursor++]]);
+        if (bkt.length) rawBuckets.push(bkt);
+      }
+      // Chain sections from lowest-energy start by best bridge-pair transition cost (avoids BPM cliffs between buckets)
+      const bktE = rawBuckets.map((arr) => percentile(arr.map((i) => dancefloorEnergy(tracks[i]) ?? 0.5), 0.5));
+      let startB = 0;
+      for (let b = 1; b < rawBuckets.length; b++) if (bktE[b] < bktE[startB]) startB = b;
+      const bridgeCost = (arrA, arrB) => {
+        const stepA = Math.max(1, Math.floor(arrA.length / 14));
+        const stepB = Math.max(1, Math.floor(arrB.length / 14));
+        let best = Infinity;
+        for (let ia = 0; ia < arrA.length; ia += stepA) {
+          const ta = tracks[arrA[ia]], ea = dancefloorEnergy(ta);
+          for (let ib = 0; ib < arrB.length; ib += stepB) {
+            const tb = tracks[arrB[ib]], eb = dancefloorEnergy(tb);
+            const c = transitionCost(ta, tb, (ea != null && eb != null) ? (eb - ea) : 0, weights);
+            if (c < best) best = c;
+          }
+        }
+        return best;
+      };
+      const usedB = new Uint8Array(rawBuckets.length);
+      const chained = [rawBuckets[startB]];
+      usedB[startB] = 1;
+      let prevB = startB;
+      while (chained.length < rawBuckets.length) {
+        let nextB = -1, bestD = Infinity;
+        for (let b = 0; b < rawBuckets.length; b++) {
+          if (usedB[b]) continue;
+          const d = bridgeCost(rawBuckets[prevB], rawBuckets[b]) + 0.25 * Math.abs(bktE[b] - bktE[prevB]);
+          if (d < bestD) { bestD = d; nextB = b; }
+        }
+        usedB[nextB] = 1;
+        chained.push(rawBuckets[nextB]);
+        prevB = nextB;
+      }
+      for (let s = 0; s < chained.length; s++) buckets[s] = chained[s];
     }
 
-    const out = [];
+    // Optimize each section with Portal Boundary Stitching (pick best entry portal from previous section's exit)
+    let out = [];
+    const seamPositions = [];
     for (let s = 0; s < numSec; s++) {
       const ids = buckets[s];
+      if (!ids || ids.length === 0) continue;
+      if (out.length > 0) seamPositions.push(out.length);
       if (ids.length < 3) {
         out.push(...ids);
       } else {
+        let startLocal = null;
+        if (out.length > 0) {
+          const prevTrack = tracks[out[out.length - 1]];
+          const prevE = dancefloorEnergy(prevTrack);
+          let bestLi = 0, bestC = Infinity;
+          for (let li = 0; li < ids.length; li++) {
+            const cand = tracks[ids[li]];
+            const ce = dancefloorEnergy(cand);
+            const eDelta = (prevE != null && ce != null) ? (ce - prevE) : 0;
+            const c = transitionCost(prevTrack, cand, eDelta, weights);
+            if (c < bestC) { bestC = c; bestLi = li; }
+          }
+          startLocal = bestLi;
+        }
         const sub = ids.map((i) => tracks[i]);
         const perSecSteps = opts.steps != null
           ? Math.max(50, Math.floor(opts.steps / numSec))
-          : Math.max(40000, Math.min(120000, ids.length * 600));
+          : Math.max(35000, Math.min(95000, ids.length * 480));
         let secPreset = "chill";
         if (effectivePreset === "warmup" || effectivePreset === "cooldown") {
           secPreset = effectivePreset;
@@ -1330,19 +2594,150 @@ const DJMixCore = (() => {
           if (slope > 0.08) secPreset = "warmup";
           else if (slope < -0.08) secPreset = "cooldown";
         }
-        const local = await orderSection(sub, { ...opts, dna, steps: perSecSteps, preset: secPreset, seed: seed + s * 31 });
+        const local = await orderSection(sub, {
+          ...opts,
+          dna,
+          steps: perSecSteps,
+          preset: globalArc ? preset : secPreset,
+          sectionArc: hasRanks ? {
+            ranks: ids.map(id => rankById.get(id)),
+            targets: targets.slice(out.length, out.length + ids.length),
+          } : null,
+          seed: seed + s * 31,
+          startNode: startLocal,
+        });
         out.push(...local.map((li) => ids[li]));
       }
     }
+
+    // POPMUSIC overlapping sliding-window optimization:
+    // 1) Polish +-28-track windows centered on EVERY section seam (dissolves boundary jumps)
+    const popSteps = opts.steps != null ? Math.min(3000, Math.max(50, Math.floor(opts.steps / 4))) : 7500;
+    const halfWin = 28;
+    for (let k = 0; k < seamPositions.length; k++) {
+      const seam = seamPositions[k];
+      const lo = Math.max(0, seam - halfWin);
+      const hi = Math.min(out.length - 1, seam + halfWin);
+      if (hi - lo + 1 < 6) continue;
+      const winIds = out.slice(lo, hi + 1);
+      const winTracks = winIds.map((i) => tracks[i]);
+      const local = await orderSection(winTracks, {
+        ...opts,
+        dna,
+        steps: popSteps,
+        pinEnds: true,
+        skipArc: !hasRanks,
+        sectionArc: hasRanks ? {
+          ranks: winIds.map(id => rankById.get(id)),
+          targets: targets.slice(lo, hi + 1),
+        } : null,
+        seed: seed + 701 + k * 17,
+      });
+      for (let p = 0; p < local.length; p++) out[lo + p] = winIds[local[p]];
+    }
+
+    // 2) Strided POPMUSIC sweep over the worst remaining high-cost windows
+    async function polishWorstWindows(seq, maxWins, stepBudget, seedBase) {
+      const copy = seq.slice();
+      const winSize = 48;
+      const stride = 32;
+      const winScores = [];
+      const minLo = anchorPin;
+      const maxLo = copy.length - anchorPin - winSize;
+      for (let lo = minLo; lo <= maxLo; lo += stride) {
+        let sum = 0;
+        for (let p = lo; p < lo + winSize - 1; p++) {
+          const a = tracks[copy[p]], b = tracks[copy[p + 1]];
+          const ea = dancefloorEnergy(a), eb = dancefloorEnergy(b);
+          sum += transitionCost(a, b, (ea != null && eb != null) ? (eb - ea) : 0, weights);
+        }
+        winScores.push([sum, lo]);
+      }
+      winScores.sort((a, b) => b[0] - a[0]);
+      const count = Math.min(maxWins, winScores.length);
+      for (let wIdx = 0; wIdx < count; wIdx++) {
+        const lo = winScores[wIdx][1];
+        const winIds = copy.slice(lo, lo + winSize);
+        const winTracks = winIds.map((i) => tracks[i]);
+        const local = await orderSection(winTracks, {
+          ...opts,
+          dna,
+          steps: stepBudget,
+          pinEnds: true,
+          skipArc: !hasRanks,
+          sectionArc: hasRanks ? {
+            ranks: winIds.map(id => rankById.get(id)),
+            targets: targets.slice(lo, lo + winSize),
+          } : null,
+          seed: seedBase + wIdx * 29,
+        });
+        for (let p = 0; p < local.length; p++) copy[lo + p] = winIds[local[p]];
+      }
+      return copy;
+    }
+
+    if (out.length >= 60 && popSteps >= 500) {
+      out = await polishWorstWindows(out, 10, Math.floor(popSteps * 0.8), seed + 1301);
+    }
+    const polishedOrder = await globalSparsePolish(tracks, out, dna, weights, {
+      ...opts,
+      pinEdgeCount: anchorPin,
+      rankById: hasRanks ? rankById : null,
+      targets: hasRanks ? targets : null,
+      arcW: globalArc ? 0.85 : (hasRanks ? 0.45 : 0),
+    });
+    const arcError = list => list.reduce((sum, id, pos) => {
+      const r = rankById.get(id);
+      if (r == null) return sum;
+      const diff = r - targets[pos];
+      return sum + diff * diff;
+    }, 0);
+    const endMean = (list, start, count) => {
+      let s = 0, c = 0;
+      for (let i = start; i < start + count && i < list.length; i++) {
+        const r = rankById.get(list[i]);
+        if (r != null) { s += r; c++; }
+      }
+      return c ? s / c : 0.5;
+    };
+    const endGuardOk = !anchorEnds || anchorPin <= 0 || (
+      Math.abs(endMean(polishedOrder, 0, anchorPin) - targets[0]) <= Math.abs(endMean(out, 0, anchorPin) - targets[0]) + 0.02 &&
+      Math.abs(endMean(polishedOrder, m - anchorPin, anchorPin) - targets[m - 1]) <= Math.abs(endMean(out, m - anchorPin, anchorPin) - targets[m - 1]) + 0.02
+    );
+    if ((!globalArc || arcError(polishedOrder) <= arcError(out) + 0.005 * m) && endGuardOk) out = polishedOrder;
+    out = await repairArtistCollisions(tracks, out, dna, weights, { pinEdgeCount: anchorPin });
+
+    // No-regression safeguard for Automatic mode: never degrade an already well-ordered playlist
+    if (preset === "auto") {
+      const candFull = out.concat(unmixIndices);
+      const inputFull = mixIndices.concat(unmixIndices);
+      const candRep = check(tracks, candFull, { dna });
+      const inputRep = check(tracks, inputFull, { dna });
+      if (!isBetterMixReport(candRep, inputRep)) {
+        let polished = mixIndices.slice();
+        if (polished.length >= 60 && popSteps >= 500) {
+          polished = await polishWorstWindows(polished, 8, Math.floor(popSteps * 0.7), seed + 2111);
+        }
+        polished = await repairArtistCollisions(tracks, polished, dna, weights);
+        const polishedFull = polished.concat(unmixIndices);
+        const polishedRep = check(tracks, polishedFull, { dna });
+        let bestFull = isBetterMixReport(candRep, inputRep) ? candFull : inputFull;
+        let bestRep = isBetterMixReport(candRep, inputRep) ? candRep : inputRep;
+        if (isBetterMixReport(polishedRep, bestRep)) bestFull = polishedFull;
+        return bestFull;
+      }
+    }
+
     return out.concat(unmixIndices);
   }
 
-  // --- 10. Diagnostics & Fluidity Metrics ---
+  // --- 10. Diagnostics & Dual-Calibrated Fluidity Metrics ---
 
   // Recommends the best native Spotify Mix preset, bar length, and beatmatch flag for a transition.
-  // Follows Spotify Mix's real rules: 16 bars only unlocks >110 BPM; pitch-lock degrades >4% and
-  // falls back >10%; live drummers / beatless tracks work best with beatmatch off.
+  // Heuristic suggestions only. Spotify controls the actual playback transitions.
   function suggestSpotifyTransition(a, b) {
+    if (!validBpm(a.bpm) || !validBpm(b.bpm))
+      return { preset: "Fade", bars: 2, beatmatch: false, manual: true, reason: "tempo unavailable" };
     const fa = grooveFamily(a), fb = grooveFamily(b);
     const { pct } = bpmDiffPct(a.bpm, b.bpm);
     const ea = dancefloorEnergy(a), eb = dancefloorEnergy(b);
@@ -1397,6 +2792,17 @@ const DJMixCore = (() => {
     };
   }
 
+  // Overlap fraction alpha in [0.18, 1.0] for the planned transition type (short cuts overlap far less than long blends).
+  function overlapAlpha(advice) {
+    if (!advice) return 0.65;
+    if (advice.preset === "Slam") return 0.18;
+    if (advice.preset === "Smooth Crossfade") return 0.22;
+    if (advice.preset === "Melt") return 0.35;
+    if (advice.preset === "Fade") return advice.bars <= 4 ? 0.50 : 0.70;
+    if (advice.preset === "Rise" || advice.preset === "Wave") return 0.78;
+    return 1.0; // Blend 8-16b
+  }
+
   function analyzeTransitions(tracks, o) {
     const plan = [];
     for (let i = 1; i < o.length; i++) {
@@ -1411,23 +2817,108 @@ const DJMixCore = (() => {
     return plan;
   }
 
+  // Perceptual transition friction with human-noticeable deadbands:
+  // A genuinely beatmatched, harmonically compatible, groove-matched transition scores 0.0 friction
+  // (so a truly seamless set can reach 98-100/100), while real BPM cliffs, off-wheel clashes, live-drum
+  // drift, and vocal/timbre shocks still carry full penalties. Also prevents v1 audio-features load
+  // from causing a false 99 -> 79 cliff on clean mixes.
+  function perceptualEdgeCost(a, b, eDelta, dna) {
+    const kC = keyCost(a.cam, b.cam, { a, b, energyDelta: eDelta });
+    const knownKeyC = a.cam && b.cam ? kC : 0;
+    const vClash = vocalClashCost(a, b, knownKeyC);
+    const mud = densityMudCost(a, b);
+    const rC = rhythmCost(a, b);
+    const cPhrase = phrasingCost(a, b);
+    const cVibe = vibeCost(a, b);
+    const cStep = Math.abs(eDelta) > 0.22 ? 1.2 * (Math.abs(eDelta) - 0.22) : 0;
+
+    const advice = suggestSpotifyTransition(a, b);
+    const alpha = overlapAlpha(advice);
+
+    // Audible BPM friction calibrated to Spotify Mix's pitch-lock engine:
+    // <=2.5% is imperceptible (0), 2.5-4% is inside pitch-lock sweet spot (<=0.16),
+    // 4-6% is mildly audible, >6% strains pitch-lock, >10% falls back to fade.
+    // Half/double-time bridges carry moderate perceptual friction (0.55 compat / 1.45 incompat)
+    // separate from the optimizer's stricter halfPenalty so 1-2 pocket bridges don't crater scores.
+    let fBpm = 0.15;
+    if (validBpm(a.bpm) && validBpm(b.bpm)) {
+      const { pct, mult } = bpmDiffPct(a.bpm, b.bpm);
+      const fa = grooveFamily(a), fb = grooveFamily(b);
+      const minQ = Math.min(gridStability(a), gridStability(b));
+      let pCurve = 0;
+      if (pct <= 0.025) {
+        pCurve = 0;
+      } else if (pct <= 0.04) {
+        const u = (pct - 0.025) / 0.015;
+        pCurve = 0.16 * u * u;
+      } else if (pct <= 0.06) {
+        const u = (pct - 0.04) / 0.02;
+        pCurve = 0.16 + 0.49 * (0.45 * u + 0.55 * u * u);
+      } else if (pct <= 0.10) {
+        const u = (pct - 0.06) / 0.04;
+        pCurve = 0.65 + 1.50 * (0.35 * u + 0.65 * u * u);
+      } else {
+        pCurve = Math.min(3.6, 2.15 + 12.0 * (pct - 0.10));
+      }
+      let pHalf = 0;
+      if (mult !== 1) {
+        const compatHalf = (fa === fb) ||
+          (fa === "urban_rhythmic" && fb === "bass_fast") || (fa === "bass_fast" && fb === "urban_rhythmic") ||
+          (fa === "club_quantized" && fb === "bass_fast") || (fa === "bass_fast" && fb === "club_quantized") ||
+          (((fa === "pop_club" && fb === "bass_fast") || (fa === "bass_fast" && fb === "pop_club")) && minQ >= 0.60) ||
+          (((fa === "urban_rhythmic" && fb === "pop_club") || (fa === "pop_club" && fb === "urban_rhythmic")) && minQ >= 0.55);
+        pHalf = compatHalf ? 0.55 : 1.45;
+      }
+      const pMeter = (num(a.timeSignature) && a.timeSignature > 0 && num(b.timeSignature) && b.timeSignature > 0 && a.timeSignature !== b.timeSignature) ? 1.6 : 0;
+      fBpm = (fa === "beatless" || fb === "beatless")
+        ? 0.25 * pCurve + pMeter
+        : Math.min(3.6, pCurve + pHalf + pMeter);
+    }
+
+    // Core 4 Camelot moves (<= 0.14) = 0 friction; smooth DJ modulations (<= 0.46) = light friction;
+    // off-wheel clashes (>= 2.0) keep full harmonic penalty.
+    const keyAtten = alpha <= 0.25 ? 0.50 : (0.60 + 0.40 * alpha);
+    let fKey = 0.10;
+    if (a.cam && b.cam) {
+      if (kC <= 0.14) fKey = 0;
+      else if (kC <= 0.46) fKey = 0.35 * (kC - 0.14) * keyAtten;
+      else fKey = (0.112 + (kC - 0.46)) * keyAtten;
+    }
+
+    const fRhythm = 0.35 * Math.max(0, rC - 0.45);
+    const vibeScale = dna.mixProfile === "open_format" ? 0.16
+      : (dna.mixProfile === "groove_cut" || dna.mixProfile === "pop_vocal") ? 0.20 : 0.25;
+    const fVibe = vibeScale * Math.max(0, cVibe - 0.85);
+    const fVocal = knownKeyC >= 1.0
+      ? alpha * 0.35 * vClash
+      : alpha * 0.08 * Math.max(0, vClash - 1.80);
+    const fBoundary = knownKeyC >= 1.0
+      ? alpha * 0.22 * Math.max(0, mud + cPhrase - 0.70)
+      : alpha * 0.06 * Math.max(0, mud + cPhrase - 1.40);
+
+    return {
+      kC, vClash, mud, rC, cVibe,
+      edgeCost: fBpm + fKey + fRhythm + fVibe + 0.55 * cStep + fVocal + fBoundary,
+    };
+  }
+
   function check(tracks, o, opts = {}) {
     let off = 0, keyPairs = 0, twins = 0, badBpmJumps = 0, artistPingPongs = 0, artistPairs = 0;
     let vocalClashes = 0, muddyTransitions = 0, driftClashes = 0;
     let bpmPctSum = 0, bpmPctCount = 0, maxBpmDiffPct = 0;
     let energyStepSum = 0, energyStepCount = 0;
-    let vibeSum = 0, totalTransitionCost = 0, fluidityCostSum = 0;
+    let vibeSum = 0, totalTransitionCost = 0, fluidityCostSum = 0, clunkers = 0;
 
     const dna = opts.dna || analyzePlaylist(tracks);
     const weights = PROFILE_WEIGHTS[dna.mixProfile] || PROFILE_WEIGHTS.balanced;
     const artistLists = tracks.map(trackArtistKeys);
     const energies = tracks.map(dancefloorEnergy);
+    const edgeQualities = [];
 
     for (let i = 1; i < o.length; i++) {
       const a = tracks[o[i - 1]], b = tracks[o[i]];
       const ea = energies[o[i - 1]], eb = energies[o[i]];
       const eDelta = (ea != null && eb != null) ? (eb - ea) : 0;
-      const kC = keyCost(a.cam, b.cam, { a, b, energyDelta: eDelta });
       if (a.cam && b.cam) {
         keyPairs++;
         if (offWheel(a.cam, b.cam)) off++;
@@ -1443,31 +2934,20 @@ const DJMixCore = (() => {
       }
 
       if (ea != null && eb != null) {
-        energyStepSum += eDelta;
+        energyStepSum += Math.abs(eDelta);
         energyStepCount++;
       }
 
-      const knownKeyC = a.cam && b.cam ? kC : 0;
-      const vClash = vocalClashCost(a, b, knownKeyC);
-      const mud = densityMudCost(a, b);
-      const rC = rhythmCost(a, b);
-      const cPhrase = phrasingCost(a, b);
-      const cVibe = vibeCost(a, b);
-      const cBpm = bpmCost(a, b);
-      const cStep = Math.abs(eDelta) > 0.14 ? 1.8 * (Math.abs(eDelta) - 0.14) : 0;
-      if (vClash >= 1.8) vocalClashes++;
-      if (mud >= 0.75) muddyTransitions++;
-      if (rC >= 1.2) driftClashes++;
+      const pe = perceptualEdgeCost(a, b, eDelta, dna);
+      if (pe.vClash >= 1.8) vocalClashes++;
+      if (pe.mud >= 0.75) muddyTransitions++;
+      if (pe.rC >= 1.2) driftClashes++;
+      if (pe.edgeCost > 1.6) clunkers++;
 
-      vibeSum += cVibe;
+      vibeSum += pe.cVibe;
       totalTransitionCost += transitionCost(a, b, eDelta, weights);
-      // Fluidity reflects real DJ mixability on a 0-100 scale without SA's inflated weights or null-wormhole barriers
-      const fBpm = (validBpm(a.bpm) && validBpm(b.bpm)) ? Math.min(3.0, cBpm) : 0.4;
-      const fKey = (a.cam && b.cam) ? kC : 0.25;
-      const vocalFactor = knownKeyC >= 1.0 ? 0.45 : 0.10;
-      const boundaryFactor = knownKeyC >= 1.0 ? 0.30 : 0.12;
-      fluidityCostSum += fBpm + fKey + 0.65 * rC + 0.45 * cVibe + 0.75 * cStep +
-        vocalFactor * vClash + boundaryFactor * (mud + cPhrase);
+      fluidityCostSum += pe.edgeCost;
+      edgeQualities.push(Math.exp(-pe.edgeCost / 2.2));
 
       const hasA = artistLists[o[i - 1]].length > 0;
       const hasB = artistLists[o[i]].length > 0;
@@ -1478,8 +2958,74 @@ const DJMixCore = (() => {
 
     const edges = Math.max(1, o.length - 1);
     const avgFluidityCost = fluidityCostSum / edges;
-    const fluidityScore = Math.round(clip(100 * Math.exp(-avgFluidityCost / 2.2), 0, 100));
+    const meanQ = edgeQualities.length ? edgeQualities.reduce((s, v) => s + v, 0) / edgeQualities.length : 1;
+    const clunkerRate = clunkers / edges;
+    const qAbs = meanQ * (1 - 0.22 * clunkerRate);
+
+    // Dual-calibrated Fluidity Score: combines clunker-aware absolute quality (Q_abs)
+    // with diversity-gated ordering efficiency (E_order) relative to a strictly
+    // permutation-invariant canonical baseline (so Preview "After" === re-opened "Before").
+    let fluidityNorm = qAbs;
+    if (o.length >= 6) {
+      const m = o.length;
+      const sigs = o.map((idx) => {
+        const t = tracks[idx];
+        return t.uri || `${t.title || ""}|${(t.artists || []).join(",")}|${t.bpm ?? ""}|${t.energy ?? ""}|${t.cam ? camStr(t.cam) : ""}`;
+      });
+      const canon = Array.from({ length: m }, (_, k) => k)
+        .sort((a, b) => (sigs[a] < sigs[b] ? -1 : sigs[a] > sigs[b] ? 1 : 0))
+        .map((k) => o[k]);
+
+      const sampleCount = Math.min(m - 1, 18);
+      let randSum = 0, randSqSum = 0, randN = 0, lbSum = 0;
+      const stride = m > 1 ? Math.max(1, Math.floor(m / sampleCount)) : 1;
+      for (let u = 0; u < m; u++) {
+        const tu = tracks[canon[u]];
+        const eu = energies[canon[u]];
+        let bestU = Infinity;
+        for (let s = 1; s <= sampleCount; s++) {
+          const v = (u + s * stride + ((u * 7 + s * 13) % Math.max(1, stride))) % m;
+          if (v === u) continue;
+          const tv = tracks[canon[v]];
+          const ev = energies[canon[v]];
+          const c = perceptualEdgeCost(tu, tv, (eu != null && ev != null) ? (ev - eu) : 0, dna).edgeCost;
+          randSum += c;
+          randSqSum += c * c;
+          randN++;
+          if (c < bestU) bestU = c;
+        }
+        if (bestU < Infinity) lbSum += bestU;
+      }
+      if (randN > 0) {
+        const muRand = randSum / randN;
+        const varPl = Math.max(0, randSqSum / randN - muRand * muRand);
+        const cLB = lbSum / m;
+        const gamma = varPl / (varPl + 0.35);
+        const denom = muRand - cLB;
+        const eOrder = denom > 1e-4 ? clip((muRand - avgFluidityCost) / denom, 0, 1) : qAbs;
+        const beta = 0.18;
+        fluidityNorm = (1 - beta * gamma) * qAbs + (beta * gamma) * eOrder;
+        if (avgFluidityCost <= cLB + 0.03) fluidityNorm = Math.max(fluidityNorm, qAbs);
+      }
+    }
+
+    const fluidityScore = Math.round(clip(100 * fluidityNorm, 0, 100));
     const complete = o.length === tracks.length && new Set(o).size === tracks.length;
+    const arcTracks = o.map(i => tracks[i]).filter(t => t.mixable !== false && !(t.speechiness > 0.66));
+    const ranks = energyRank(arcTracks);
+    const preset = !opts.preset || opts.preset === "auto"
+      ? (dna.recommendedPreset === "journey" ? "auto" : dna.recommendedPreset) : opts.preset;
+    const errors = ranks.map((r, i) => r == null ? null : Math.abs(r - target(i / Math.max(1, ranks.length - 1), ranks.length, preset))).filter(num);
+    const arcFit = errors.length >= 3 && new Set(ranks.filter(num)).size > 1
+      ? Math.round(100 * (1 - errors.reduce((a,b) => a + b, 0) / errors.length)) : null;
+    const coverage = {
+      total: tracks.length,
+      tempo: tracks.filter(t => validBpm(t.bpm)).length,
+      key: tracks.filter(t => t.cam).length,
+      cues: tracks.filter(t => num(t.cueFadeIn) || num(t.cueFadeOut)).length,
+      vocal: tracks.filter(t => t.vocalActivity != null).length,
+      mixability: tracks.filter(t => typeof t.mixable === "boolean").length,
+    };
     return {
       off,
       keyPairs,
@@ -1492,7 +3038,8 @@ const DJMixCore = (() => {
       vocalClashes,
       muddyTransitions,
       driftClashes,
-      fluidityScore,
+      fluidityScore: bpmPctCount || keyPairs || energyStepCount ? fluidityScore : null,
+      arcFit, coverage,
       meanEnergyStep: energyStepCount ? energyStepSum / energyStepCount : null,
       avgBpmDiffPct: bpmPctCount ? bpmPctSum / bpmPctCount : 0,
       maxBpmDiffPct,
@@ -1512,6 +3059,8 @@ const DJMixCore = (() => {
     outroRunway,
     runwayPrior,
     gridStability,
+    effectiveBpm,
+    tempoLane,
     grooveFamily,
     rhythmCost,
     bpmDiffPct,
@@ -1532,28 +3081,2053 @@ const DJMixCore = (() => {
     VIBE_ARCHETYPES,
     classifyTrackVibe,
     analyzePlaylist,
+    baseTitle,
     clusterPockets,
     order,
     suggestSpotifyTransition,
+    overlapAlpha,
     analyzeTransitions,
     check,
   };
 })();
 
+// DJ Mix Multi-Round Seed Crawler v2 (Zero User Playlists):
+// Pure musical/editorial heterogeneous knowledge graph:
+//   Track <-> Artist (primary vs featured) <-> Related Artists (Mutual Proximity)
+//   Track <-> Album <-> Record Label / Imprint (major-label dampened)
+//   Track <-> Producer / Writer Credits
+//   Artist <-> Micro-Genre Tags (IDF-weighted)
+// Scored with Local Approximate PPR Push + RP3beta degree/popularity debiasing,
+// 4-layer anti-drift firewall (feature-hop firewall, collaborator reciprocity,
+// seed-anchored triangle closure, fixed seed-anchor Vibe DNA), strict ETI/catalog
+// hygiene filters, canonical deduplication, and DJ-aware MMR selection.
+const DJMixCrawler = (() => {
+  const VARIOUS_ARTISTS_ID = "spotify:artist:0LyfQWJT6nXafLPZqxe9Of";
+
+  const MODES = {
+    tight: {
+      label: "Tight (On-Vibe)",
+      alpha: 0.38,
+      betaShift: -0.06,
+      sigmaVibe: 1.85,
+      omega: 0.44,
+      vibeMin: 0.80,
+      mmrLambda: 0.80,
+      quotas: [0.65, 0.25, 0.10, 0.0],
+      maxAlbumsPerArtist: 2,
+      maxRelatedExpand: 8,
+    },
+    balanced: {
+      label: "Balanced Discovery",
+      alpha: 0.28,
+      betaShift: 0.02,
+      sigmaVibe: 2.25,
+      omega: 0.34,
+      vibeMin: 0.62,
+      mmrLambda: 0.70,
+      quotas: [0.45, 0.35, 0.15, 0.05],
+      maxAlbumsPerArtist: 3,
+      maxRelatedExpand: 12,
+    },
+    deep: {
+      label: "Deep Cuts (Underground)",
+      alpha: 0.20,
+      betaShift: 0.18,
+      sigmaVibe: 2.50,
+      omega: 0.28,
+      vibeMin: 0.60,
+      mmrLambda: 0.58,
+      quotas: [0.30, 0.35, 0.25, 0.10],
+      maxAlbumsPerArtist: 4,
+      maxRelatedExpand: 14,
+    },
+  };
+
+  const EDGE_TAU = {
+    producer: 0.95,
+    primary_artist: 0.90,
+    related_artist: 0.85,
+    imprint_label: 0.75,
+    writer: 0.65,
+    album_sibling: 0.62,
+    micro_genre: 0.60,
+    featured_artist: 0.50,
+    track_sim: 0.82,
+  };
+
+  const MAJOR_LABEL_RE = /\b(universal|sony\s+music|warner|atlantic|republic|interscope|columbia|rca\s+records|capitol|def\s+jam|epic\s+records|virgin|emi|umg|sme|wmg|polydor|island\s+records|geffen|arista|elektra|parlophone)\b/i;
+
+  // Stage 2: MusicBrainz / Apple Music ETI (Extra Title Information) pollution filters
+  const ETI_EXTRACT_RE = /\(([^)]+)\)|\[([^\]]+)\]|\s+-\s+(.+)$/g;
+  const VARIANT_ETI_RE = new RegExp(
+    "\\b(?:" + [
+      "sped\\s*up", "speed\\s*up", "slowed(?:\\s*(?:\\+|&|and|n|')\\s*reverb)?",
+      "nightcore", "8d\\s*audio", "432\\s*hz", "pitched\\s*(?:up|down)",
+      "chopped\\s*(?:&|and|n|'n'?)\\s*screwed", "tiktok\\s*(?:version|edit|remix)",
+      "karaoke", "instrumental(?:\\s*version)?", "a\\s*cappella", "acapella",
+      "clean(?:\\s*(?:version|edit|radio))?", "radio\\s*edit", "edited", "censored",
+      "commentary", "track\\s*by\\s*track", "interview", "voice\\s*memo",
+      "demo(?:\\s*version)?", "rehearsal", "outtake", "alternate\\s*take",
+      "live(?:\\s+(?:at|in|from|on|version|session|recording))?",
+      "unplugged", "tiny\\s*desk", "bbc\\s*radio\\s*1", "spotify\\s*singles?",
+    ].join("|") + ")\\b",
+    "i"
+  );
+
+  const HOLIDAY_HARD_RE = /\b(christmas|x-?mas|jingle\s*bells?|santa\s*claus|mistletoe|silent\s*night|feliz\s*navidad|navidad|winter\s*wonderland|sleigh\s*ride|reindeer|yuletide|hanukkah|chanukah|kwanzaa|holly\s*jolly|deck\s*the\s*halls|o\s*holy\s*night|frosty\s*the\s*snowman|rudolph|merry\s*little|no[eë]l)\b/i;
+  const HOLIDAY_SOFT_RE = /\b(holiday|winter|festive|carol|snowfall)\b/i;
+  const HOLIDAY_ALBUM_RE = /\b(christmas|x-?mas|holiday\s*(?:hits|classics|album|ep|special)|merry|festive|winter\s*wonderland|navidad)\b/i;
+
+  const SOUNDTRACK_RE = /\b((?:original\s+(?:motion\s+picture|television|series|game|broadway|cast)\s+)?(?:soundtrack|score|o\.?s\.?t\.?)|from\s+the\s+(?:motion\s+picture|netflix|hbo|disney|film|movie|series|video\s+game)|music\s+(?:from|inspired\s+by)\s+the|main\s+title\s+theme|end\s+credits|score\s+suite)\b/i;
+  const NON_MUSIC_RE = /\b(white\s*noise|brown\s*noise|pink\s*noise|rain\s*sounds?|ocean\s*waves|binaural\s*beats?|sleep\s*(?:sounds?|music)|guided\s*meditation|asmr|audiobook|podcast|stand-?up\s*comedy|chapter\s*\d+)\b/i;
+  const SKIT_ETI_RE = /\b(skit|interlude)\b/i;
+
+  // Coarse super-genre normalization for Spotify's 800+ hyper-specific genre strings
+  const SUPER_GENRE_RULES = [
+    ["hip-hop-trap", /\b(trap|hip\s*hop|rap|drill|plugg|rage|grime|boom\s*bap|gangsta|southern|atl|memphis|phonk|cloud\s*rap)\b/i],
+    ["rnb-soul", /\b(r&b|rnb|soul|neo\s*soul|funk|motown|quiet\s*storm|contemporary\s*r&b)\b/i],
+    ["latin-urban", /\b(reggaeton|urbano|latin|dembow|corrido|banda|bachata|salsa|cumbia|perreo|trap\s*latino)\b/i],
+    ["electronic-club", /\b(house|techno|trance|edm|electro|dubstep|drum\s*and\s*bass|dnb|jungle|garage|ukg|hardstyle|industrial|ambient|idm|synthwave|breakbeat|disco|nu-?disco)\b/i],
+    ["rock-alt", /\b(rock|metal|punk|grunge|shoegaze|post-?punk|emo|britpop|indie\s*rock|garage\s*rock|psychedelic|prog|hardcore)\b/i],
+    ["pop", /\b(pop|dance\s*pop|synth-?pop|electropop|k-?pop|j-?pop|teen\s*pop|hyperpop|dream\s*pop|art\s*pop)\b/i],
+    ["indie-folk", /\b(indie|folk|singer-?songwriter|americana|bedroom|lo-?fi|acoustic)\b/i],
+    ["country", /\b(country|bluegrass|honky\s*tonk|outlaw\s*country|nashville)\b/i],
+    ["jazz-classical", /\b(jazz|blues|bossa|classical|orchestra|opera|piano|chamber|soundtrack)\b/i],
+    ["afro-caribbean", /\b(afrobeats?|afropop|amapiano|dancehall|reggae|dub|soca|calypso)\b/i],
+  ];
+
+  const clamp = (x, lo, hi) => Math.max(lo, Math.min(hi, x));
+  const fin = (x) => typeof x === "number" && Number.isFinite(x);
+
+  function normalizeTitle(title) {
+    return String(title || "")
+      .toLowerCase()
+      .replace(/\s*[\(\[]([^)\]]*(remaster|radio\s*edit|single\s*version|album\s*version|explicit|clean|deluxe|bonus|feat\.?|ft\.?|with\s+|mono|stereo|\d{4})[^)\]]*)[\)\]]/gi, "")
+      .replace(/\s*-\s*(remaster(ed)?|radio\s*edit|single\s*version|\d{4}\s*remaster).*$/i, "")
+      .replace(/[^\p{L}\p{N}]+/gu, " ")
+      .trim();
+  }
+
+  function primaryArtistKey(track) {
+    const first = (track?.artists && track.artists[0]) || "";
+    return String(first).toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  }
+
+  function trackDedupKey(track) {
+    if (track?.isrc) return `isrc:${String(track.isrc).toUpperCase()}`;
+    const a = primaryArtistKey(track);
+    const t = normalizeTitle(track?.title || track?.name || "");
+    if (a && t) return `at:${a}::${t}`;
+    return track?.uri || track?.id || "";
+  }
+
+  function trackIdFromUri(uri) {
+    if (!uri) return "";
+    const s = String(uri);
+    const m = s.match(/spotify:track:([a-zA-Z0-9]+)/) || s.match(/track\/([a-zA-Z0-9]+)/);
+    return m ? m[1] : (/^[a-zA-Z0-9]{22}$/.test(s) ? s : "");
+  }
+
+  function artistIdFromUri(uri) {
+    if (!uri) return "";
+    const s = String(uri);
+    const m = s.match(/spotify:artist:([a-zA-Z0-9]+)/) || s.match(/artist\/([a-zA-Z0-9]+)/);
+    return m ? m[1] : "";
+  }
+
+  function extractETI(title) {
+    const parts = [];
+    const s = String(title || "");
+    let m;
+    ETI_EXTRACT_RE.lastIndex = 0;
+    while ((m = ETI_EXTRACT_RE.exec(s)) !== null) {
+      const seg = (m[1] || m[2] || m[3] || "").trim();
+      if (seg) parts.push(seg);
+    }
+    return parts;
+  }
+
+  function toSuperGenres(genres) {
+    const set = new Set();
+    for (const raw of genres || []) {
+      const g = String(raw || "").trim();
+      if (!g) continue;
+      for (const [sg, re] of SUPER_GENRE_RULES) {
+        if (re.test(g)) set.add(sg);
+      }
+    }
+    return set;
+  }
+
+  function jaccardSets(a, b) {
+    if (!a?.size || !b?.size) return 0;
+    let inter = 0;
+    for (const x of a) if (b.has(x)) inter++;
+    const union = a.size + b.size - inter;
+    return union > 0 ? inter / union : 0;
+  }
+
+  function available(t) {
+    return t?.isPlayable !== false && t?.is_playable !== false && t?.playability?.playable !== false &&
+      t?.isLocal !== true && t?.is_local !== true && !t?.restrictions?.reason;
+  }
+
+  // Stage 1 & 2 Catalog Pollution Filter
+  function isCleanTrack(track, opts = {}) {
+    if (!track?.uri || !/^spotify:track:[a-zA-Z0-9_]+$/.test(track.uri)) return false;
+    if (!available(track)) return false;
+
+    const albType = String(track.albumType || track.album_type || "").toLowerCase();
+    if (albType === "compilation") return false;
+
+    const aIds = track.artistIds || [];
+    const albArtists = track.albumArtistIds || [];
+    if (aIds.includes(VARIOUS_ARTISTS_ID) || albArtists.includes(VARIOUS_ARTISTS_ID)) return false;
+    if ((track.artists || []).some((n) => /^various artists$/i.test(String(n || "")))) return false;
+
+    const maxDur = opts.allowLong ? 900_000 : 540_000;
+    if (fin(track.durationMs) && (track.durationMs < 75_000 || track.durationMs > maxDur)) return false;
+
+    const title = String(track.title || track.name || "");
+    const albumName = String(track.albumName || "");
+    const combined = `${title} ${albumName}`;
+
+    if (NON_MUSIC_RE.test(combined)) return false;
+
+    if (!opts.seedIsHoliday) {
+      if (HOLIDAY_HARD_RE.test(combined)) return false;
+      if (HOLIDAY_SOFT_RE.test(title) && HOLIDAY_ALBUM_RE.test(albumName)) return false;
+      if (HOLIDAY_ALBUM_RE.test(albumName)) return false;
+    }
+
+    // ETI-only variant filter (avoids false positives on "Live Your Life", "Slow Dancing in the Dark", "Cleanin' Out My Closet")
+    const etis = extractETI(title);
+    for (const seg of etis) {
+      if (VARIANT_ETI_RE.test(seg)) return false;
+      if (SKIT_ETI_RE.test(seg) && (!fin(track.durationMs) || track.durationMs < 110_000)) return false;
+    }
+    // Also catch unparenthesized "sped up" / "slowed + reverb" / "karaoke" anywhere in album or title
+    if (/\b(sped\s*up|slowed\s*(?:\+|&|and)\s*reverb|karaoke|nightcore|8d\s*audio)\b/i.test(combined)) return false;
+
+    // Soundtracks: block unless album primary artist is in the seed scene (e.g. Metro Boomin Spider-Verse)
+    if (SOUNDTRACK_RE.test(combined)) {
+      const seedScene = opts.seedSceneArtists;
+      const primaryAlbArt = albArtists[0] || aIds[0];
+      if (!seedScene || !primaryAlbArt || !seedScene.has(primaryAlbArt)) return false;
+    }
+
+    return true;
+  }
+
+  // Canonical deduplication: prefers explicit > studio album > earlier release > higher score
+  function dedupeCandidates(candidates) {
+    const byIsrc = new Map();
+    const byKey = new Map();
+
+    const better = (a, b) => {
+      const expA = a.track?.explicit === true ? 1 : 0;
+      const expB = b.track?.explicit === true ? 1 : 0;
+      if (expA !== expB) return expA > expB;
+      const albA = String(a.track?.albumType || "").toLowerCase() === "album" ? 1 : 0;
+      const albB = String(b.track?.albumType || "").toLowerCase() === "album" ? 1 : 0;
+      if (albA !== albB) return albA > albB;
+      const yA = fin(a.track?.year) ? a.track.year : 9999;
+      const yB = fin(b.track?.year) ? b.track.year : 9999;
+      if (yA !== yB && Math.abs(yA - yB) >= 1 && yA < 9999 && yB < 9999) return yA < yB;
+      return (a.rel ?? a.debiased ?? 0) > (b.rel ?? b.debiased ?? 0);
+    };
+
+    for (const c of candidates) {
+      const isrc = c.track?.isrc ? String(c.track.isrc).toUpperCase() : null;
+      if (isrc) {
+        const prev = byIsrc.get(isrc);
+        if (!prev || better(c, prev)) byIsrc.set(isrc, c);
+      } else {
+        const key = trackDedupKey(c.track);
+        const prev = byKey.get(key);
+        if (!prev || better(c, prev)) byKey.set(key, c);
+      }
+    }
+
+    // Merge ISRC survivors with normalized title key so clean/explicit or single/album pairs without shared ISRC still collapse
+    const merged = new Map();
+    for (const c of [...byIsrc.values(), ...byKey.values()]) {
+      const a = primaryArtistKey(c.track);
+      const t = normalizeTitle(c.track?.title || c.track?.name || "");
+      const normKey = a && t ? `at:${a}::${t}` : trackDedupKey(c.track);
+      const prev = merged.get(normKey);
+      if (!prev || better(c, prev)) merged.set(normKey, c);
+    }
+    return [...merged.values()];
+  }
+
+  // 8D Acoustic Vibe DNA Vector & Shrinkage-Regularized Mahalanobis Gate
+  const PRIOR_WEIGHTS = [1.45, 1.50, 1.20, 1.00, 1.25, 1.05, 0.85, 0.80];
+  const PRIOR_STD = [0.22, 0.20, 0.16, 0.24, 0.28, 0.26, 0.14, 0.80];
+
+  function bpmOctaveDiff(logA, logB) {
+    const d0 = Math.abs(logA - logB);
+    const d1 = Math.abs(logA - logB - 1);
+    const dm1 = Math.abs(logA - logB + 1);
+    return Math.min(d0, d1, dm1);
+  }
+
+  function extractVibeVector(track) {
+    const bpm = fin(track?.bpm) && track.bpm > 30 && track.bpm < 260 ? Math.log2(track.bpm) : null;
+    const vals = [
+      bpm,
+      fin(track?.energy) ? clamp(track.energy, 0, 1) : null,
+      fin(track?.danceability) ? clamp(track.danceability, 0, 1) : null,
+      fin(track?.valence) ? clamp(track.valence, 0, 1) : null,
+      fin(track?.acousticness) ? clamp(track.acousticness, 0, 1) : null,
+      fin(track?.instrumentalness) ? clamp(track.instrumentalness, 0, 1) : null,
+      fin(track?.speechiness) ? clamp(track.speechiness, 0, 1) : null,
+      fin(track?.year) && track.year > 1920 && track.year < 2100 ? (track.year - 2000) / 15 : null,
+    ];
+    let present = 0;
+    for (let i = 0; i < vals.length; i++) if (vals[i] != null) present++;
+    return { vals, present };
+  }
+
+  function weightedDistSq(vA, vB, varArr) {
+    let sum = 0, usedW = 0, totalW = 0;
+    for (let i = 0; i < PRIOR_WEIGHTS.length; i++) {
+      totalW += PRIOR_WEIGHTS[i];
+      if (vA.vals[i] == null || vB.vals[i] == null) continue;
+      const diff = i === 0 ? bpmOctaveDiff(vA.vals[i], vB.vals[i]) : (vA.vals[i] - vB.vals[i]);
+      const v = varArr ? varArr[i] : (PRIOR_STD[i] * PRIOR_STD[i]);
+      sum += PRIOR_WEIGHTS[i] * ((diff * diff) / Math.max(1e-4, v));
+      usedW += PRIOR_WEIGHTS[i];
+    }
+    if (usedW < 1e-6) return null;
+    return sum * (totalW / usedW);
+  }
+
+  function fitCluster(vecs) {
+    const d = PRIOR_WEIGHTS.length;
+    const n = vecs.length;
+    const mean = new Array(d).fill(null);
+    const variance = new Array(d).fill(0);
+    const lambda = d / (n + d);
+
+    for (let i = 0; i < d; i++) {
+      const xs = [];
+      for (const v of vecs) if (v.vals[i] != null) xs.push(v.vals[i]);
+      if (!xs.length) {
+        variance[i] = PRIOR_STD[i] * PRIOR_STD[i];
+        continue;
+      }
+      if (i === 0) {
+        const ref = xs[0];
+        let s = 0;
+        for (const x of xs) {
+          let folded = x;
+          if (Math.abs(x - 1 - ref) < Math.abs(folded - ref)) folded = x - 1;
+          if (Math.abs(x + 1 - ref) < Math.abs(folded - ref)) folded = x + 1;
+          s += folded;
+        }
+        mean[i] = s / xs.length;
+      } else {
+        mean[i] = xs.reduce((a, b) => a + b, 0) / xs.length;
+      }
+      let ss = 0;
+      for (const x of xs) {
+        const diff = i === 0 ? bpmOctaveDiff(x, mean[i]) : (x - mean[i]);
+        ss += diff * diff;
+      }
+      const empVar = xs.length > 1 ? ss / (xs.length - 1) : PRIOR_STD[i] * PRIOR_STD[i];
+      const priorVar = PRIOR_STD[i] * PRIOR_STD[i];
+      variance[i] = Math.max(priorVar * 0.28, (1 - lambda) * empVar + lambda * priorVar);
+    }
+    return { mean: { vals: mean, present: mean.filter((x) => x != null).length }, variance };
+  }
+
+  function fitVibeModel(seedTracks) {
+    const vecs = (seedTracks || []).map(extractVibeVector).filter((v) => v.present >= 2);
+    if (!vecs.length) return { clusters: [], hasFeatures: false };
+
+    if (vecs.length >= 4) {
+      let maxD = -1, p1 = 0, p2 = 1, sumD = 0, pairs = 0;
+      for (let i = 0; i < vecs.length; i++) {
+        for (let j = i + 1; j < vecs.length; j++) {
+          const d2 = weightedDistSq(vecs[i], vecs[j], null);
+          if (d2 == null) continue;
+          const dist = Math.sqrt(d2);
+          sumD += dist;
+          pairs++;
+          if (dist > maxD) { maxD = dist; p1 = i; p2 = j; }
+        }
+      }
+      const meanDist = pairs ? sumD / pairs : 0;
+      if (meanDist > 2.55 && maxD > 3.6) {
+        let cA = vecs[p1], cB = vecs[p2];
+        let gA = [], gB = [];
+        for (let iter = 0; iter < 4; iter++) {
+          gA = []; gB = [];
+          for (const v of vecs) {
+            const dA = weightedDistSq(v, cA, null) ?? 0;
+            const dB = weightedDistSq(v, cB, null) ?? 0;
+            if (dA <= dB) gA.push(v); else gB.push(v);
+          }
+          if (!gA.length || !gB.length) break;
+          cA = fitCluster(gA).mean;
+          cB = fitCluster(gB).mean;
+        }
+        if (gA.length >= 2 && gB.length >= 2) {
+          return { clusters: [fitCluster(gA), fitCluster(gB)], hasFeatures: true, multimodal: true };
+        }
+      }
+    }
+    return { clusters: [fitCluster(vecs)], hasFeatures: true, multimodal: false };
+  }
+
+  function vibeGate(track, model, sigma = 2.25) {
+    if (!model?.hasFeatures || !model.clusters?.length) return 0.72;
+    const vec = extractVibeVector(track);
+    if (vec.present < 2) return 0.62;
+    let bestGate = 0;
+    const denom = 2 * sigma * sigma;
+    for (const c of model.clusters) {
+      const d2 = weightedDistSq(vec, c.mean, c.variance);
+      if (d2 == null) continue;
+      const normD2 = d2 / PRIOR_WEIGHTS.length;
+      const g = Math.exp(-normD2 / denom);
+      if (g > bestGate) bestGate = g;
+    }
+    return clamp(bestGate, 0.02, 1.0);
+  }
+
+  function cosineSimVibe(trackA, trackB) {
+    const vA = extractVibeVector(trackA);
+    const vB = extractVibeVector(trackB);
+    let dot = 0, nA = 0, nB = 0, dims = 0;
+    for (let i = 0; i < PRIOR_WEIGHTS.length; i++) {
+      if (vA.vals[i] == null || vB.vals[i] == null) continue;
+      const a = i === 0 ? (vA.vals[i] - 6.9) / PRIOR_STD[0] : (vA.vals[i] - 0.5) / PRIOR_STD[i];
+      const b = i === 0 ? (vB.vals[i] - 6.9) / PRIOR_STD[0] : (vB.vals[i] - 0.5) / PRIOR_STD[i];
+      const w = PRIOR_WEIGHTS[i];
+      dot += w * a * b;
+      nA += w * a * a;
+      nB += w * b * b;
+      dims++;
+    }
+    if (dims < 2 || nA < 1e-6 || nB < 1e-6) return 0.5;
+    return clamp((dot / Math.sqrt(nA * nB) + 1) / 2, 0, 1);
+  }
+
+  // Heterogeneous Editorial Music Graph with Local Approximate PPR Push
+  class MusicGraph {
+    constructor() {
+      this.nodes = new Map();
+      this.adj = new Map();
+      this.collabPairs = new Map(); // "a|b" -> { count, aOnB, bOnA }
+      this.relatedMap = new Map();  // artistUri -> Set(relatedUri)
+      this.artistNeighbors = new Map(); // artistUri -> Set(connected artistUri)
+      this.artistGenres = new Map();    // artistUri -> Set(superGenre)
+    }
+
+    ensureNode(id, type, data = null, round = 0) {
+      if (!id) return null;
+      let node = this.nodes.get(id);
+      if (!node) {
+        node = { id, type, data: data || {}, round, inDeg: 0 };
+        this.nodes.set(id, node);
+        this.adj.set(id, new Map());
+      } else {
+        if (data) node.data = { ...node.data, ...data };
+        if (round < node.round) node.round = round;
+      }
+      return node;
+    }
+
+    addEdge(u, v, rawWeight, edgeType, bidirectional = true) {
+      if (!u || !v || u === v || !(rawWeight > 0)) return;
+      const tau = EDGE_TAU[edgeType] ?? 0.6;
+      const w = rawWeight * tau;
+      const addDir = (from, to) => {
+        const nbrs = this.adj.get(from);
+        if (!nbrs) return;
+        const prev = nbrs.get(to);
+        if (!prev) {
+          nbrs.set(to, { weight: w, types: new Set([edgeType]) });
+          const target = this.nodes.get(to);
+          if (target) target.inDeg++;
+        } else {
+          prev.weight += w;
+          prev.types.add(edgeType);
+        }
+      };
+      addDir(u, v);
+      if (bidirectional) addDir(v, u);
+    }
+
+    recordCollab(artistIds, recording) {
+      const unique = [...new Set((artistIds || []).filter(Boolean))];
+      if (unique.length < 2) return;
+      const primary = unique[0];
+      for (let i = 0; i < unique.length; i++) {
+        for (let j = i + 1; j < unique.length; j++) {
+          const a = unique[i], b = unique[j];
+          const [lo, hi] = a < b ? [a, b] : [b, a];
+          const key = `${lo}|${hi}`;
+          let rec = this.collabPairs.get(key);
+          if (!rec) {
+            rec = { recordings: new Set(), count: 0, loOnHi: false, hiOnLo: false };
+            this.collabPairs.set(key, rec);
+          }
+          const keys = Array.isArray(recording) ? recording : [recording].filter(Boolean);
+          const repeated = keys.some(k => rec.recordings.has(k));
+          keys.forEach(k => rec.recordings.add(k));
+          if (repeated) continue;
+          rec.count++;
+          if (primary === lo) rec.hiOnLo = true;
+          if (primary === hi) rec.loOnHi = true;
+
+          if (!this.artistNeighbors.has(a)) this.artistNeighbors.set(a, new Set());
+          if (!this.artistNeighbors.has(b)) this.artistNeighbors.set(b, new Set());
+          this.artistNeighbors.get(a).add(b);
+          this.artistNeighbors.get(b).add(a);
+        }
+      }
+    }
+
+    getCollabInfo(a, b) {
+      if (!a || !b || a === b) return { count: 0, mutual: false };
+      const [lo, hi] = a < b ? [a, b] : [b, a];
+      const rec = this.collabPairs.get(`${lo}|${hi}`);
+      if (!rec) return { count: 0, mutual: false };
+      return { count: rec.count, mutual: rec.loOnHi && rec.hiOnLo };
+    }
+
+    recordRelated(fromArtist, toArtist) {
+      if (!fromArtist || !toArtist || fromArtist === toArtist) return false;
+      if (!this.relatedMap.has(fromArtist)) this.relatedMap.set(fromArtist, new Set());
+      this.relatedMap.get(fromArtist).add(toArtist);
+      if (!this.artistNeighbors.has(fromArtist)) this.artistNeighbors.set(fromArtist, new Set());
+      if (!this.artistNeighbors.has(toArtist)) this.artistNeighbors.set(toArtist, new Set());
+      this.artistNeighbors.get(fromArtist).add(toArtist);
+      this.artistNeighbors.get(toArtist).add(fromArtist);
+      return Boolean(this.relatedMap.get(toArtist)?.has(fromArtist));
+    }
+
+    isMutualRelated(a, b) {
+      return Boolean(this.relatedMap.get(a)?.has(b) && this.relatedMap.get(b)?.has(a));
+    }
+
+    seedTriangleCount(artistUri, seedNeighborhood) {
+      const nbrs = this.artistNeighbors.get(artistUri);
+      if (!nbrs || !seedNeighborhood?.size) return 0;
+      let count = 0;
+      for (const n of nbrs) {
+        if (seedNeighborhood.has(n) && n !== artistUri) count++;
+      }
+      return count;
+    }
+
+    // Andersen-Chung-Lang Local Approximate PPR Push with bridge-degree dampening & feature-hop firewall
+    runApproxPPR(seedDist, { alpha = 0.28, eps = 1e-4, gamma = 0.80, seedArtistIds = new Set(), seedTrackUris = new Set() } = {}) {
+      const p = new Map();
+      const r = new Map();
+      const pathTypes = new Map();
+      const queue = [];
+      const inQueue = new Set();
+
+      for (const [id, mass] of seedDist.entries()) {
+        if (!(mass > 0)) continue;
+        r.set(id, mass);
+        pathTypes.set(id, new Set(["seed"]));
+        queue.push(id);
+        inQueue.add(id);
+      }
+
+      let head = 0;
+      const maxPushes = 12000;
+      let pushes = 0;
+
+      while (head < queue.length && pushes < maxPushes) {
+        const uId = queue[head++];
+        inQueue.delete(uId);
+        const uNode = this.nodes.get(uId);
+        const nbrs = this.adj.get(uId);
+        if (!uNode || !nbrs?.size) continue;
+
+        const ru = r.get(uId) || 0;
+        const uDeg = Math.max(1, uNode.inDeg || nbrs.size);
+        if (ru / uDeg < eps) continue;
+
+        pushes++;
+        p.set(uId, (p.get(uId) || 0) + alpha * ru);
+        r.set(uId, 0);
+
+        const isSeedOrigin = seedTrackUris.has(uId) || seedArtistIds.has(uId);
+        const entries = [];
+        let totalW = 0;
+
+        for (const [vId, info] of nbrs.entries()) {
+          const vNode = this.nodes.get(vId);
+          if (!vNode) continue;
+
+          // Feature-hop firewall: never traverse out along a pure featured_artist edge past hop 1
+          const onlyFeatured = info.types.size === 1 && info.types.has("featured_artist");
+          if (onlyFeatured && !isSeedOrigin) continue;
+
+          const vDeg = Math.max(1, vNode.inDeg || 1);
+          const exp = (vNode.type === "label" || onlyFeatured) ? Math.max(gamma, 1.0) : gamma * 0.65;
+          const w = info.weight / Math.pow(vDeg, exp);
+          if (w > 0) {
+            entries.push([vId, w, info.types]);
+            totalW += w;
+          }
+        }
+        if (totalW <= 0) continue;
+
+        const pushMass = (1 - alpha) * ru;
+        for (let i = 0; i < entries.length; i++) {
+          const [vId, w, types] = entries[i];
+          const delta = pushMass * (w / totalW);
+          const nextR = (r.get(vId) || 0) + delta;
+          r.set(vId, nextR);
+
+          let pt = pathTypes.get(vId);
+          if (!pt) { pt = new Set(); pathTypes.set(vId, pt); }
+          for (const t of types) pt.add(t);
+
+          const vNode = this.nodes.get(vId);
+          const vDeg = Math.max(1, vNode?.inDeg || 1);
+          if (nextR / vDeg >= eps && !inQueue.has(vId)) {
+            queue.push(vId);
+            inQueue.add(vId);
+          }
+        }
+      }
+
+      // Flush remaining residual into p (scaled by alpha) so shallow nodes keep their mass
+      for (const [id, rem] of r.entries()) {
+        if (rem > 1e-7) p.set(id, (p.get(id) || 0) + rem * alpha);
+      }
+
+      return { p, pathTypes };
+    }
+  }
+
+  function computeBetaAdapt(seedMeanPop, modeCfg) {
+    const base = 0.28 + 0.45 * (1 - clamp(seedMeanPop, 0, 100) / 100) + (modeCfg.betaShift || 0);
+    return clamp(base, 0.22, 0.85);
+  }
+
+  function debiasFactor(track, crawlInDeg, betaAdapt) {
+    const pop = fin(track?.popularity) ? clamp(track.popularity, 0, 100) : 48;
+    // Keep the popularity advantage bounded even for zero-play releases.
+    // The endpoints are at most 3^beta apart, preserving graph relevance.
+    return 1 / (Math.pow(50 + pop, betaAdapt) * Math.pow(Math.log(2 + Math.max(0, crawlInDeg)), 0.22));
+  }
+
+  function selectMMR(rankedCandidates, targetSize, opts = {}) {
+    if (targetSize <= 0) return [];
+    const K = Math.max(1, targetSize);
+    const modeCfg = MODES[opts.mode] || MODES.balanced;
+    const lambda = fin(opts.mmrLambda) ? opts.mmrLambda : modeCfg.mmrLambda;
+    const maxPerArtist = Math.max(2, opts.maxPerArtist || Math.floor(0.10 * K));
+    const seedArtistIds = new Set(opts.seedArtistIds || []);
+    const seedArtistCap = opts.singleArtistSeed ? Math.min(3, maxPerArtist) : maxPerArtist;
+
+    const pool = dedupeCandidates(rankedCandidates);
+    if (!pool.length) return [];
+
+    const quotas = (opts.quotas || modeCfg.quotas).map((q) => Math.ceil(q * K));
+    const roundCounts = [0, 0, 0, 0, 0];
+    const artistCounts = new Map();
+    const albumCounts = new Map();
+    const selected = [];
+    const usedKeys = new Set();
+    const maxSimilarity = new Float64Array(pool.length);
+
+    const artistKey = (tr) => (tr.artistIds && tr.artistIds[0]) || primaryArtistKey(tr) || tr.uri;
+    const canTake = (tr, relaxed = false) => {
+      if (relaxed) return true;
+      const ak = artistKey(tr);
+      const baseCap = seedArtistIds.has(ak) ? seedArtistCap : maxPerArtist;
+      if ((artistCounts.get(ak) || 0) >= baseCap) return false;
+      const albCap = Math.max(2, Math.ceil(baseCap * 0.75));
+      if (tr.album && (albumCounts.get(tr.album) || 0) >= albCap) return false;
+      return true;
+    };
+
+    const pickOne = (respectQuotas, relaxedCap = false) => {
+      let bestIdx = -1;
+      let bestScore = -Infinity;
+      const lastSelected = selected.length ? selected[selected.length - 1].track : null;
+      const lastArtist = lastSelected ? artistKey(lastSelected) : null;
+
+      for (let i = 0; i < pool.length; i++) {
+        const c = pool[i];
+        const key = trackDedupKey(c.track);
+        if (usedKeys.has(key)) continue;
+        if (!canTake(c.track, relaxedCap)) continue;
+
+        const rBucket = clamp((c.round || 1) - 1, 0, 3);
+        if (respectQuotas && roundCounts[rBucket] >= quotas[rBucket]) continue;
+
+        const cArtist = artistKey(c.track);
+        const maxSim = maxSimilarity[i];
+        // Soft penalty against back-to-back same primary artist (except featured-artist bridge)
+        const isFeatBridge = lastSelected && (lastSelected.artistIds || []).slice(1).includes(cArtist);
+        const backToBackPen = (cArtist === lastArtist && !isFeatBridge) ? 0.35 : 0;
+        const mmr = lambda * c.rel - (1 - lambda) * maxSim - backToBackPen;
+        if (mmr > bestScore) {
+          bestScore = mmr;
+          bestIdx = i;
+        }
+      }
+      if (bestIdx < 0) return false;
+      const chosen = pool[bestIdx];
+      usedKeys.add(trackDedupKey(chosen.track));
+      const ak = artistKey(chosen.track);
+      artistCounts.set(ak, (artistCounts.get(ak) || 0) + 1);
+      if (chosen.track.album) albumCounts.set(chosen.track.album, (albumCounts.get(chosen.track.album) || 0) + 1);
+      roundCounts[clamp((chosen.round || 1) - 1, 0, 3)]++;
+      // Each remaining candidate only needs to compare against the new pick.
+      for (let i = 0; i < pool.length; i++) {
+        const t = pool[i].track;
+        const sim = 0.55 * cosineSimVibe(t, chosen.track) + (artistKey(t) === ak ? 0.30 : 0)
+          + (t.album && t.album === chosen.track.album ? 0.15 : 0);
+        maxSimilarity[i] = Math.max(maxSimilarity[i], sim);
+      }
+      selected.push(chosen);
+      return true;
+    };
+
+    while (selected.length < K) {
+      if (!pickOne(true, false)) {
+        if (!pickOne(false, false)) {
+          if (opts.mode === "tight" || !pickOne(false, true)) break;
+        }
+      }
+    }
+    return selected;
+  }
+
+  async function crawl(seeds, adapter, opts = {}) {
+    if (!Array.isArray(seeds) || !seeds.length) throw new Error("At least 1 seed is required");
+    const mode = MODES[opts.mode] ? opts.mode : "balanced";
+    const modeCfg = MODES[mode];
+    const rounds = clamp(Number(opts.rounds) || 3, 1, 4);
+    const targetSize = clamp(Number(opts.targetSize) || 50, 10, 200);
+    const includeSeeds = opts.includeSeeds !== false;
+    const onProgress = opts.onProgress || (() => {});
+    const beamWidths = opts.beamWidths || [20, 14, 10, 8];
+    const kappas = [0.55, 1.0, 1.25, 1.4];
+
+    const graph = new MusicGraph();
+    const seedTrackUris = new Set();
+    const seedArtistIds = new Set();
+    const seedTracks = [];
+    // Exclusion covers the full source, even when the graph uses a sample.
+    const sourceKeys = new Set();
+    const identities = t => [t.uri, trackDedupKey(t), trackDedupKey({ ...t, isrc: null })].filter(Boolean);
+    const remember = t => identities(t).forEach(k => sourceKeys.add(k));
+    const fromSource = t => identities(t).some(k => sourceKeys.has(k));
+    function sampleEvenly(list, limit) {
+      if (list.length <= limit) return list.slice();
+      if (limit <= 1) return list.slice(0, limit);
+      return Array.from({ length: limit }, (_, i) => list[Math.round(i * (list.length - 1) / (limit - 1))]);
+    }
+    const sampledKeys = new Set();
+    function registerSeed(t) {
+      remember(t);
+      seedTrackUris.add(t.uri);
+      const keys = identities(t);
+      if (!keys.some(k => sampledKeys.has(k))) seedTracks.push(t);
+      keys.forEach(k => sampledKeys.add(k));
+    }
+    function enrich(track, features) {
+      for (const [key, value] of Object.entries(features || {})) {
+        if (value != null && track[key] == null) track[key] = value;
+      }
+    }
+    const seedGroups = [];
+    const seedSuperGenres = new Set();
+    const seedProducers = new Set();
+    const seedIndieLabels = new Set();
+
+    onProgress({ round: 0, totalRounds: rounds, phase: "Resolving seeds…", candidates: 0, artistsExpanded: 0 });
+
+    for (const s of seeds) {
+      const groupDist = new Map();
+      if (s.type === "track") {
+        if (s.uri) sourceKeys.add(s.uri);
+        const tr = s.track || (adapter.getTrack ? await adapter.getTrack(s.uri) : null);
+        if (tr?.uri && !available(tr)) remember(tr);
+        if (tr?.uri && available(tr)) {
+          graph.ensureNode(tr.uri, "track", tr, 0);
+          registerSeed(tr);
+          groupDist.set(tr.uri, 1.0);
+          graph.recordCollab(tr.artistIds, identities(tr));
+          (tr.artistIds || []).forEach((aId, idx) => {
+            seedArtistIds.add(aId);
+            graph.ensureNode(aId, "artist", { uri: aId }, 0);
+            graph.addEdge(tr.uri, aId, idx === 0 ? 1.0 : 0.75, idx === 0 ? "primary_artist" : "featured_artist", true);
+          });
+          if (tr.label && !MAJOR_LABEL_RE.test(tr.label)) {
+            const lblId = `label:${tr.label.toLowerCase().trim()}`;
+            seedIndieLabels.add(lblId);
+            graph.ensureNode(lblId, "label", { name: tr.label }, 0);
+            graph.addEdge(tr.uri, lblId, 0.9, "imprint_label", true);
+          }
+        }
+      } else if (s.type === "artist") {
+        seedArtistIds.add(s.uri);
+        graph.ensureNode(s.uri, "artist", { uri: s.uri, name: s.name || "" }, 0);
+        const ag = adapter.getArtistGraph ? await adapter.getArtistGraph(s.uri) : null;
+        if (ag?.genres?.length) {
+          const sg = toSuperGenres(ag.genres);
+          graph.artistGenres.set(s.uri, sg);
+          for (const g of sg) seedSuperGenres.add(g);
+        }
+        const top = (ag?.topTracks || []).filter(t => t?.uri && available(t)).slice(0, 10);
+        const chosen = [];
+        if (top.length) {
+          chosen.push(...top.slice(0, 2));
+          const rest = top.slice(2).sort((a, b) => (a.popularity ?? 50) - (b.popularity ?? 50));
+          chosen.push(...rest.slice(0, 3));
+        }
+        const totalMass = chosen.length || 1;
+        for (const tr of chosen) {
+          if (!tr?.uri || !available(tr)) continue;
+          graph.ensureNode(tr.uri, "track", tr, 0);
+          registerSeed(tr);
+          graph.recordCollab(tr.artistIds, identities(tr));
+          graph.addEdge(s.uri, tr.uri, 1.0, "primary_artist", true);
+          groupDist.set(tr.uri, 1 / totalMass);
+        }
+        if (!chosen.length) groupDist.set(s.uri, 1.0);
+      } else if (s.type === "playlist") {
+        // Only reads the user's OWN seed playlist — never crawls other users' playlists
+        const source = s.tracks ? { tracks: s.tracks } : await adapter.getPlaylistTracks?.(s.uri, 10000);
+        if (!source?.tracks || (source.totalTracks != null && (source.readCount ?? source.tracks.length) !== source.totalTracks))
+          throw Error("Incomplete seed playlist. Please reload it and try again.");
+        for (const uri of source.uris || []) sourceKeys.add(uri);
+        const plTracks = source.tracks.filter(t => t?.uri);
+        plTracks.forEach(remember);
+        const usable = plTracks.filter(available);
+        const sampled = sampleEvenly(usable, 50);
+        const mass = 1 / Math.max(1, sampled.length);
+        for (const tr of sampled) {
+          graph.ensureNode(tr.uri, "track", tr, 0);
+          registerSeed(tr);
+          graph.recordCollab(tr.artistIds, identities(tr));
+          groupDist.set(tr.uri, (groupDist.get(tr.uri) || 0) + mass);
+          (tr.artistIds || []).forEach((aId, idx) => {
+            if (idx === 0) seedArtistIds.add(aId);
+            graph.ensureNode(aId, "artist", { uri: aId }, 0);
+            graph.addEdge(tr.uri, aId, idx === 0 ? 0.9 : 0.5, idx === 0 ? "primary_artist" : "featured_artist", true);
+          });
+        }
+      }
+      if (groupDist.size) seedGroups.push(groupDist);
+    }
+
+    if (!seedTracks.length && !seedGroups.length) {
+      throw new Error("Could not resolve any tracks from the provided seeds");
+    }
+
+    if (adapter.enrichAudioFeatures && seedTracks.length) {
+      const seedIds = seedTracks.map((t) => trackIdFromUri(t.uri)).filter(Boolean);
+      const featMap = await adapter.enrichAudioFeatures(seedIds);
+      for (const tr of seedTracks) {
+        const f = featMap?.[trackIdFromUri(tr.uri)];
+        if (f) {
+          enrich(tr, f);
+          graph.ensureNode(tr.uri, "track", tr, 0);
+        }
+      }
+    }
+
+    const seedIsHoliday = seedTracks.some((t) => HOLIDAY_HARD_RE.test(t.title || "") || HOLIDAY_ALBUM_RE.test(t.albumName || ""));
+    const allowLong = seedTracks.some((t) => fin(t.durationMs) && t.durationMs > 540_000);
+    const seedYears = seedTracks.map((t) => t.year).filter((y) => fin(y) && y > 1920 && y < 2100);
+    const seedMeanYear = seedYears.length ? seedYears.reduce((a, b) => a + b, 0) / seedYears.length : null;
+    const seedAlbums = new Set(seedTracks.map(t => t.album).filter(a => a?.startsWith("spotify:album:")));
+    const yearSpread = seedYears.length >= 3
+      ? Math.sqrt(seedYears.reduce((sum,y)=>sum + (y - seedMeanYear) ** 2, 0) / seedYears.length) : null;
+    const audioDimensions = t => extractVibeVector(t).vals.slice(0, -1).filter(fin).length;
+    const vibeModel = fitVibeModel(mode === "tight" ? seedTracks.filter(t => audioDimensions(t) >= 3) : seedTracks);
+    if (mode === "tight" && !vibeModel.hasFeatures)
+      throw Error("Tight needs at least three audio attributes per reference. Try Balanced or different seeds.");
+    const pops = seedTracks.map((t) => t.popularity).filter(fin);
+    const seedMeanPop = pops.length ? pops.reduce((a, b) => a + b, 0) / pops.length : 52;
+    const betaAdapt = computeBetaAdapt(seedMeanPop, modeCfg);
+    const alpha = seedGroups.length === 1 && seeds[0].type === "track"
+      ? Math.min(0.42, modeCfg.alpha + 0.04)
+      : modeCfg.alpha;
+
+    const globalSeedDist = new Map();
+    const gWeight = 1 / Math.max(1, seedGroups.length);
+    for (const grp of seedGroups) {
+      for (const [id, m] of grp.entries()) {
+        globalSeedDist.set(id, (globalSeedDist.get(id) || 0) + m * gWeight);
+      }
+    }
+
+    const expandedArtists = new Set();
+    const expandedAlbums = new Set();
+    const expandedTracks = new Set();
+    const seedNeighborhood = new Set(seedArtistIds);
+    const artistProducerHits = new Map(); // artistUri -> Set(producerId)
+    const artistLabelHits = new Map();    // artistUri -> Set(indieLabelId)
+
+    const cleanOpts = () => ({ seedIsHoliday, allowLong, seedSceneArtists: seedNeighborhood });
+
+    function ingestTrack(tr, round, sourceWeight = 1.0, extraEdge = null) {
+      if (!tr?.uri) return false;
+      if (!seedTrackUris.has(tr.uri) && !isCleanTrack(tr, cleanOpts())) return false;
+      graph.ensureNode(tr.uri, "track", tr, round);
+      graph.recordCollab(tr.artistIds, identities(tr));
+
+      (tr.artistIds || []).forEach((aId, idx) => {
+        graph.ensureNode(aId, "artist", { uri: aId }, round);
+        graph.addEdge(tr.uri, aId, (idx === 0 ? 1.0 : 0.55) * sourceWeight, idx === 0 ? "primary_artist" : "featured_artist", true);
+      });
+
+      if (tr.label) {
+        const isMajor = MAJOR_LABEL_RE.test(tr.label);
+        const lblId = `label:${tr.label.toLowerCase().trim()}`;
+        graph.ensureNode(lblId, "label", { name: tr.label, isMajor }, round);
+        graph.addEdge(tr.uri, lblId, isMajor ? 0.12 : 0.85, "imprint_label", true);
+        if (!isMajor) {
+          for (const aId of tr.artistIds || []) {
+            if (!artistLabelHits.has(aId)) artistLabelHits.set(aId, new Set());
+            artistLabelHits.get(aId).add(lblId);
+          }
+        }
+      }
+
+      if (extraEdge) {
+        graph.addEdge(extraEdge.from, tr.uri, extraEdge.weight, extraEdge.type, true);
+      }
+      return true;
+    }
+
+    // 4-Layer Anti-Drift Gate for expanding a candidate artist in Round 2+
+    function canExpandArtist(artistUri, round) {
+      if (seedArtistIds.has(artistUri)) return true;
+      if (round <= 1) return true;
+
+      // Hard veto if candidate's super-genre is already known and completely disjoint from seed
+      const candSG = graph.artistGenres.get(artistUri);
+      const hasGenreData = seedSuperGenres.size > 0 && candSG && candSG.size > 0;
+      const genreOverlap = hasGenreData ? jaccardSets(candSG, seedSuperGenres) : null;
+      if (hasGenreData && genreOverlap === 0) return false;
+
+      // Check shared producer or indie label with seed
+      const sharesSeedProd = [...(artistProducerHits.get(artistUri) || [])].some((p) => seedProducers.has(p));
+      const sharesSeedLabel = [...(artistLabelHits.get(artistUri) || [])].some((l) => seedIndieLabels.has(l));
+      if (sharesSeedProd || sharesSeedLabel) return true;
+
+      // Round 2: allow direct seedNeighborhood (Round-1 related artists / multi-track collabs) to expand so reciprocity & albums can be discovered
+      if (round === 2 && seedNeighborhood.has(artistUri)) return true;
+
+      // Check mutual related artist or multi-track/mutual collaboration with any seed artist
+      for (const sa of seedArtistIds) {
+        if (graph.isMutualRelated(sa, artistUri)) return true;
+        const ci = graph.getCollabInfo(sa, artistUri);
+        if (ci.count >= 2 || ci.mutual) return true;
+      }
+
+      // Seed-anchored triangle closure: must share >= 2 neighbors with seedNeighborhood
+      const triangles = graph.seedTriangleCount(artistUri, seedNeighborhood);
+      if (mode === "tight") return triangles >= 2;
+      return triangles >= 2 || (triangles >= 1 && genreOverlap !== null && genreOverlap >= 0.35);
+    }
+
+    function scoreGraph() {
+      const { p: piGlobal, pathTypes } = graph.runApproxPPR(globalSeedDist, {
+        alpha,
+        eps: 1e-4,
+        gamma: mode === "deep" ? 0.95 : 0.78,
+        seedArtistIds,
+        seedTrackUris,
+      });
+
+      const perSeedPi = seedGroups.length > 1
+        ? seedGroups.map((grp) => graph.runApproxPPR(grp, { alpha, eps: 2e-4, gamma: 0.80, seedArtistIds, seedTrackUris }).p)
+        : [piGlobal];
+
+      const scores = new Map();
+      for (const [id, node] of graph.nodes.entries()) {
+        if (node.type !== "track") continue;
+        if (!seedTrackUris.has(id) && !isCleanTrack(node.data, cleanOpts())) continue;
+
+        let graphScore = 0;
+        let hitSeeds = 0;
+        if (perSeedPi.length > 1) {
+          let rootSum = 0;
+          for (let sIdx = 0; sIdx < perSeedPi.length; sIdx++) {
+            const pv = perSeedPi[sIdx].get(id) || 0;
+            if (pv > 1e-5) {
+              rootSum += Math.sqrt(pv);
+              hitSeeds++;
+            }
+          }
+          graphScore = (rootSum * rootSum) * (1 + 0.60 * Math.log(1 + Math.max(0, hitSeeds - 1)));
+        } else {
+          graphScore = piGlobal.get(id) || 0;
+          hitSeeds = graphScore > 1e-5 ? 1 : 0;
+        }
+        if (graphScore <= 0 && !seedTrackUris.has(id)) continue;
+
+        // Multi-path corroboration bonus (e.g., reached via producer + related_artist + primary_artist)
+        const pTypes = pathTypes.get(id);
+        const distinctTypes = pTypes ? Math.max(1, pTypes.size) : 1;
+        graphScore *= (1 + 0.35 * (distinctTypes - 1));
+
+        // Scene cohesion check on track's primary artist
+        const aIds = node.data?.artistIds || [];
+        const primaryA = aIds[0];
+        const isSeedArt = aIds.some((a) => seedArtistIds.has(a));
+        const inSeedHood = aIds.some((a) => seedNeighborhood.has(a));
+        const triangles = primaryA ? graph.seedTriangleCount(primaryA, seedNeighborhood) : 0;
+
+        // Super-genre alignment against fixed seed centroid (hard drop disjoint super-genres)
+        let genreMult = 1.0;
+        if (seedSuperGenres.size > 0 && primaryA) {
+          const candSG = graph.artistGenres.get(primaryA);
+          if (candSG && candSG.size > 0) {
+            const j = jaccardSets(candSG, seedSuperGenres);
+            if (j === 0 && !isSeedArt) continue;
+            genreMult = 0.70 + 0.60 * j;
+          }
+        }
+
+        // Anti-crossover-hub check: penalize tracks whose primary artist is NOT in seedNeighborhood and has < 2 triangles
+        if (isSeedArt) graphScore *= (mode === "tight" ? 1.45 : 1.15);
+        else if (inSeedHood || triangles >= 2) graphScore *= (mode === "tight" ? 1.30 : 1.15);
+        else if (expandedArtists.size >= 3) {
+          graphScore *= (mode === "tight" ? 0.08 : 0.35);
+        }
+
+        // Soft era tether (prevents 1970s/2000s whiplash unless seed spans eras)
+        let eraMult = 1.0;
+        if (seedMeanYear != null && fin(node.data?.year)) {
+          const dy = Math.abs(node.data.year - seedMeanYear);
+          const defaultWidth = mode === "tight" ? 10 : 16;
+          // A playlist focused on one release period gives stronger evidence
+          // about era than an equally sized collection spanning decades.
+          const sigmaY = yearSpread == null ? defaultWidth : clamp(2 * yearSpread, 2, defaultWidth);
+          eraMult = 0.55 + 0.45 * Math.exp(-(dy * dy) / (2 * sigmaY * sigmaY));
+        }
+
+        if (seedAlbums.has(node.data.album)) graphScore *= 1.25;
+        const debiased = graphScore * genreMult * eraMult * debiasFactor(node.data, node.inDeg, betaAdapt);
+        scores.set(id, {
+          id,
+          track: node.data,
+          round: node.round,
+          graphScore,
+          debiased,
+          hitSeeds,
+          triangles,
+          inSeedHood: isSeedArt || inSeedHood,
+          distinctTypes,
+          inDeg: node.inDeg,
+        });
+      }
+      return { piGlobal, scores };
+    }
+
+    // --- Multi-Round Pure-Music Graph Expansion ---
+    for (let r = 1; r <= rounds; r++) {
+      const kappa = kappas[Math.min(r - 1, kappas.length - 1)];
+      const beam = beamWidths[Math.min(r - 1, beamWidths.length - 1)];
+
+      let frontierTracks = [];
+      let frontierArtists = [];
+
+      if (r === 1) {
+        // Avoid discarding the tail of a long playlist on the first expansion.
+        const select = seeds.every(s => s.type === "playlist") ? sampleEvenly : (list, limit) => list.slice(0, limit);
+        frontierTracks = select(seedTracks, beam);
+        const aSet = new Set(seedArtistIds);
+        for (const tr of frontierTracks) {
+          for (const aId of tr.artistIds || []) aSet.add(aId);
+        }
+        frontierArtists = select([...aSet], Math.max(8, Math.ceil(beam * 0.6)));
+      } else {
+        const { scores } = scoreGraph();
+        const ranked = [...scores.values()]
+          .filter((c) => !expandedTracks.has(c.id))
+          .map((c) => ({
+            ...c,
+            frontier: c.debiased * Math.pow(vibeGate(c.track, vibeModel, modeCfg.sigmaVibe), kappa),
+          }))
+          .sort((a, b) => b.frontier - a.frontier);
+
+        frontierTracks = ranked.slice(0, Math.ceil(beam * 0.5)).map((c) => c.track);
+
+        // Candidate artists: combine top related artists + top-ranked track primary artists, gated by 4-layer anti-drift firewall
+        const aCands = new Map();
+        for (const c of ranked.slice(0, beam * 2)) {
+          const aId = c.track.artistIds?.[0];
+          if (aId && !expandedArtists.has(aId)) {
+            aCands.set(aId, Math.max(aCands.get(aId) || 0, c.frontier));
+          }
+        }
+        for (const sa of seedNeighborhood) {
+          if (!expandedArtists.has(sa)) {
+            aCands.set(sa, Math.max(aCands.get(sa) || 0, 0.01));
+          }
+        }
+        for (const expA of expandedArtists) {
+          for (const relA of graph.relatedMap.get(expA) || []) {
+            if (!expandedArtists.has(relA)) {
+              aCands.set(relA, Math.max(aCands.get(relA) || 0, 0.005));
+            }
+          }
+        }
+
+        const sortedArtists = [...aCands.entries()]
+          .filter(([aId]) => canExpandArtist(aId, r))
+          .sort((a, b) => {
+            const triDiff = graph.seedTriangleCount(b[0], seedNeighborhood) - graph.seedTriangleCount(a[0], seedNeighborhood);
+            if (triDiff !== 0 && r === 2) return triDiff;
+            return b[1] - a[1];
+          });
+
+        frontierArtists = sortedArtists.slice(0, Math.min(modeCfg.maxRelatedExpand, Math.ceil(beam * 0.6))).map(([aId]) => aId);
+      }
+
+      onProgress({
+        round: r,
+        totalRounds: rounds,
+        phase: `Round ${r}/${rounds}: crawling ${frontierArtists.length} artists & ${frontierTracks.length} tracks…`,
+        candidates: [...graph.nodes.values()].filter((n) => n.type === "track").length,
+        artistsExpanded: expandedArtists.size,
+      });
+
+      const albumsToScan = [];
+
+      if (adapter.getArtistGraph) {
+        for (const aUri of frontierArtists) {
+          if (expandedArtists.has(aUri)) continue;
+          expandedArtists.add(aUri);
+          const ag = await adapter.getArtistGraph(aUri);
+          if (!ag) continue;
+
+          graph.ensureNode(aUri, "artist", { uri: aUri, name: ag.name || "", followers: ag.followers ?? null }, r);
+
+          // Micro-genres -> super-genres + IDF-weighted tag nodes + hard disjoint super-genre veto
+          if (Array.isArray(ag.genres) && ag.genres.length) {
+            const sg = toSuperGenres(ag.genres);
+            graph.artistGenres.set(aUri, sg);
+            if (seedArtistIds.has(aUri)) {
+              for (const g of sg) seedSuperGenres.add(g);
+            } else if (seedSuperGenres.size > 0 && sg.size > 0 && jaccardSets(sg, seedSuperGenres) === 0) {
+              seedNeighborhood.delete(aUri);
+              continue;
+            }
+            for (const rawG of ag.genres.slice(0, 6)) {
+              const gId = `genre:${String(rawG).toLowerCase().trim()}`;
+              graph.ensureNode(gId, "genre", { name: rawG }, r);
+              graph.addEdge(aUri, gId, 0.75, "micro_genre", true);
+            }
+          }
+
+          // Top tracks (skip top-heavy hits in deep mode by keeping mix of top + lower-rank tracks)
+          const topList = (ag.topTracks || []).slice(0, mode === "deep" ? 10 : 8);
+          for (const tr of topList) {
+            ingestTrack(tr, r, 0.90);
+          }
+
+          // Related artists (with Mutual Proximity boost when reciprocal)
+          for (const rel of (ag.relatedArtists || []).slice(0, 12)) {
+            if (!rel?.uri || rel.uri === aUri) continue;
+            const mutual = graph.recordRelated(aUri, rel.uri);
+            if (r === 1 && seedArtistIds.has(aUri)) seedNeighborhood.add(rel.uri);
+            graph.ensureNode(rel.uri, "artist", rel, r);
+            graph.addEdge(aUri, rel.uri, (rel.weight || 0.85) * (mutual ? 1.5 : 1.0), "related_artist", true);
+          }
+
+          // Artist's own studio albums & singles (deep cuts + true co-artist collaborators!)
+          const ownAlbums = (ag.albums || [])
+            .filter((alb) => alb?.uri && !expandedAlbums.has(alb.uri) && String(alb.type || "").toLowerCase() !== "compilation")
+            .filter((alb) => seedIsHoliday || !HOLIDAY_ALBUM_RE.test(alb.name || ""))
+            .sort((a, b) => {
+              // Prefer studio albums over singles, and closer era to seed
+              const typeScore = (x) => (String(x.type || "").toLowerCase() === "album" ? 1 : 0);
+              if (typeScore(b) !== typeScore(a)) return typeScore(b) - typeScore(a);
+              if (seedMeanYear != null) {
+                const da = fin(a.year) ? Math.abs(a.year - seedMeanYear) : 20;
+                const db = fin(b.year) ? Math.abs(b.year - seedMeanYear) : 20;
+                return da - db;
+              }
+              return (b.year || 0) - (a.year || 0);
+            });
+
+          const maxAlb = seedArtistIds.has(aUri) ? modeCfg.maxAlbumsPerArtist + 1 : modeCfg.maxAlbumsPerArtist;
+          for (const alb of ownAlbums.slice(0, maxAlb)) {
+            albumsToScan.push({ alb, sourceArtist: aUri, priority: seedArtistIds.has(aUri) ? 2 : 1 });
+          }
+
+          // AppearsOn (ONLY non-compilation, non-Various-Artists albums, strictly for seed artists in Round 1)
+          if (r === 1 && seedArtistIds.has(aUri)) {
+            const appears = (ag.appearsOn || [])
+              .filter((alb) => alb?.uri && !expandedAlbums.has(alb.uri))
+              .filter((alb) => !(alb.artistIds || []).includes(VARIOUS_ARTISTS_ID))
+              .filter((alb) => seedIsHoliday || !HOLIDAY_ALBUM_RE.test(alb.name || ""))
+              .slice(0, 3);
+            for (const alb of appears) {
+              albumsToScan.push({ alb, sourceArtist: aUri, priority: 1.5, isAppearsOn: true });
+            }
+          }
+        }
+      }
+
+      // Scan selected studio albums for deep cuts, album siblings, labels, and true collaborators
+      if (adapter.getAlbumTracks && albumsToScan.length) {
+        albumsToScan.sort((a, b) => b.priority - a.priority);
+        const maxAlbumsThisRound = r === 1 ? 10 : r === 2 ? 8 : 5;
+        let scannedAlb = 0;
+        for (const item of albumsToScan) {
+          if (scannedAlb >= maxAlbumsThisRound) break;
+          const albUri = item.alb.uri;
+          if (expandedAlbums.has(albUri)) continue;
+          expandedAlbums.add(albUri);
+
+          const res = await adapter.getAlbumTracks(albUri);
+          if (!res?.tracks?.length || String(res.type || "").toLowerCase() === "compilation") continue;
+          scannedAlb++;
+
+          graph.ensureNode(albUri, "album", { uri: albUri, name: res.name || item.alb.name || "", label: res.label || item.alb.label || null }, r);
+
+          for (const tr of res.tracks) {
+            // For appearsOn albums, only ingest tracks that actually feature a seed/scene artist (prevents off-genre album contamination)
+            if (item.isAppearsOn) {
+              const hasScene = (tr.artistIds || []).some((a) => seedNeighborhood.has(a) || seedArtistIds.has(a));
+              if (!hasScene) continue;
+            }
+            const enriched = {
+              ...tr,
+              album: tr.album || albUri,
+              albumName: tr.albumName || res.name || item.alb.name || "",
+              albumType: tr.albumType || res.type || item.alb.type || "album",
+              label: tr.label || res.label || item.alb.label || null,
+              year: tr.year ?? res.year ?? item.alb.year ?? null,
+            };
+            ingestTrack(enriched, r, item.isAppearsOn ? 0.80 : 0.88, { from: albUri, weight: 0.70, type: "album_sibling" });
+          }
+        }
+      }
+
+      // Expand track credits (producers & writers) + optional external similar (e.g. Last.fm / MusicBrainz)
+      const tracksToExpand = frontierTracks.filter((t) => t?.uri && !expandedTracks.has(t.uri)).slice(0, Math.max(5, Math.ceil(beam * 0.45)));
+      for (const tr of tracksToExpand) {
+        expandedTracks.add(tr.uri);
+        if (adapter.getTrackCredits && r <= 2) {
+          const credits = await adapter.getTrackCredits(trackIdFromUri(tr.uri));
+          for (const cr of (credits || []).slice(0, 6)) {
+            const role = String(cr.role || "producer").toLowerCase();
+            const isProd = /prod/i.test(role);
+            const cId = `credit:${isProd ? "producer" : "writer"}:${String(cr.name || "").toLowerCase().trim()}`;
+            if (cId.endsWith(":")) continue;
+            graph.ensureNode(cId, "credit", cr, r);
+            graph.addEdge(tr.uri, cId, isProd ? 1.0 : 0.65, isProd ? "producer" : "writer", true);
+            if (isProd) {
+              if (seedTrackUris.has(tr.uri)) seedProducers.add(cId);
+              for (const aId of tr.artistIds || []) {
+                if (!artistProducerHits.has(aId)) artistProducerHits.set(aId, new Set());
+                artistProducerHits.get(aId).add(cId);
+              }
+              // If the producer has a Spotify artist URI (e.g. Metro Boomin, Pi'erre Bourne, Kaytranada), add them to seedNeighborhood
+              if (cr.uri && /^spotify:artist:/.test(cr.uri)) {
+                if (seedTrackUris.has(tr.uri)) seedNeighborhood.add(cr.uri);
+                graph.ensureNode(cr.uri, "artist", { uri: cr.uri, name: cr.name }, r);
+                graph.addEdge(tr.uri, cr.uri, 0.95, "producer", true);
+              }
+            }
+          }
+        }
+        if (adapter.getExternalSimilar) {
+          const sims = await adapter.getExternalSimilar(tr, { round: r, mode });
+          for (const hit of sims || []) {
+            ingestTrack(hit, r, hit.weight || 0.85, { from: tr.uri, weight: hit.weight || 0.85, type: "track_sim" });
+          }
+        }
+      }
+
+      // Promote Round-1 multi-track collaborators into seedNeighborhood (never one-off crossover features!)
+      if (r === 1) {
+        for (const sa of seedArtistIds) {
+          for (const nbr of graph.artistNeighbors.get(sa) || []) {
+            const ci = graph.getCollabInfo(sa, nbr);
+            if (ci.count >= 2 || ci.mutual || graph.isMutualRelated(sa, nbr)) {
+              seedNeighborhood.add(nbr);
+            }
+          }
+        }
+      }
+    }
+
+    onProgress({
+      round: rounds,
+      totalRounds: rounds,
+      phase: "Scoring Vibe DNA & curating final tracks…",
+      candidates: [...graph.nodes.values()].filter((n) => n.type === "track").length,
+      artistsExpanded: expandedArtists.size,
+    });
+
+    const { scores } = scoreGraph();
+    const candidates = [...scores.values()].filter(c => !fromSource(c.track) && available(c.track));
+
+    candidates.sort((a, b) => b.debiased - a.debiased);
+    const enrichPool = candidates.slice(0, Math.max(targetSize * 3, 120));
+    if (adapter.enrichAudioFeatures) {
+      const missingIds = enrichPool
+        .filter((c) => audioDimensions(c.track) < 3)
+        .map((c) => trackIdFromUri(c.track.uri))
+        .filter(Boolean);
+      if (missingIds.length) {
+        const featMap = await adapter.enrichAudioFeatures(missingIds);
+        for (const c of enrichPool) {
+          const f = featMap?.[trackIdFromUri(c.track.uri)];
+          if (f) enrich(c.track, f);
+        }
+      }
+    }
+
+    const maxDeb = enrichPool.reduce((m, c) => Math.max(m, c.debiased), 1e-9);
+    const omega = modeCfg.omega;
+    // Cluster fit rejects outliers. Within the cluster, also reward proximity
+    // to an actual reference so popularity debiasing cannot dominate near ties.
+    const references = seedTracks.map(extractVibeVector);
+    function relevance(c, gate) {
+      const normGraph = clamp(Math.pow(c.debiased / maxDeb, 0.55), 0.03, 1);
+      const vec = extractVibeVector(c.track);
+      let nearest = Infinity;
+      for (const ref of references) {
+        if (vec.vals.slice(0, -1).filter((v,i) => fin(v) && fin(ref.vals[i])).length < 3) continue;
+        const d2 = weightedDistSq(vec, ref);
+        if (d2 != null) nearest = Math.min(nearest, d2);
+      }
+      const local = fin(nearest) ? Math.exp(-nearest / 2) : gate;
+      return Math.pow(normGraph, 1 - omega) * Math.pow(gate, omega) * (1 - omega + omega * local);
+    }
+
+    const finalSeedTracks = includeSeeds
+      ? seedTracks.slice(0, Math.max(1, Math.min(seedTracks.length, Math.floor(targetSize * 0.20))))
+      : [];
+    let discoveryPool = enrichPool.filter(c => {
+      let model = vibeModel;
+      if (mode === "tight") {
+        const vals = extractVibeVector(c.track).vals.slice(0, -1);
+        const clusters = vibeModel.clusters.filter(cluster =>
+          vals.filter((v, i) => fin(v) && fin(cluster.mean.vals[i])).length >= 3);
+        if (!clusters.length) return false;
+        model = { ...vibeModel, clusters };
+      }
+      c.vibeGate = vibeGate(c.track, model, modeCfg.sigmaVibe);
+      if (mode === "tight" && c.vibeGate < modeCfg.vibeMin) return false;
+      c.rel = relevance(c, c.vibeGate);
+      return true;
+    });
+    if (mode !== "tight" && vibeModel.hasFeatures) {
+      const compatible = discoveryPool.filter(c => audioDimensions(c.track) < 3 || c.vibeGate >= modeCfg.vibeMin);
+      if (compatible.length >= Math.min(targetSize, 10)) discoveryPool = compatible;
+    }
+
+    // 2) Scene-anchor vetting in tight mode (or when plenty of verified scene tracks exist)
+    if (expandedArtists.size >= 2) {
+      const sceneVetted = discoveryPool.filter((c) => c.inSeedHood || c.triangles >= 2 || c.distinctTypes >= 2);
+      if (sceneVetted.length >= Math.min(targetSize, 12)) discoveryPool = sceneVetted;
+    }
+
+    const needed = Math.max(0, targetSize - finalSeedTracks.length);
+    const picked = selectMMR(discoveryPool, needed, {
+      mode,
+      seedArtistIds: [...seedArtistIds],
+      singleArtistSeed: seeds.length === 1 && seeds[0].type === "artist",
+    });
+
+    const tracks = [...finalSeedTracks, ...picked.map((p) => p.track)];
+    const roundBreakdown = { 0: finalSeedTracks.length, 1: 0, 2: 0, 3: 0, 4: 0 };
+    for (const p of picked) {
+      const rb = clamp(p.round || 1, 1, 4);
+      roundBreakdown[rb]++;
+    }
+
+    return {
+      tracks,
+      vibeModel,
+      stats: {
+        mode,
+        rounds,
+        artistsExpanded: expandedArtists.size,
+        albumsScanned: expandedAlbums.size,
+        playlistsScanned: 0, // Zero user playlists crawled
+        graphTracks: [...graph.nodes.values()].filter((n) => n.type === "track").length,
+        graphArtists: [...graph.nodes.values()].filter((n) => n.type === "artist").length,
+        selectedCount: tracks.length,
+        targetSize,
+        audioCoverage: enrichPool.length ? enrichPool.filter(c => audioDimensions(c.track) >= 3).length / enrichPool.length : 0,
+        discoveries: picked.length,
+        seedMeanPop: Math.round(seedMeanPop),
+        betaAdapt: Number(betaAdapt.toFixed(2)),
+        roundBreakdown,
+        avgVibeGate: picked.length
+          ? Number((picked.reduce((s, p) => s + (p.vibeGate || 0), 0) / picked.length).toFixed(2))
+          : null,
+      },
+    };
+  }
+
+  // Offline playlist quality evaluator (for CI regression tests & diagnostics)
+  function evaluatePlaylist(tracks, seedTracks = [], opts = {}) {
+    const list = tracks || [];
+    const n = list.length;
+    if (!n) return { count: 0, pollutionRate: 0, duplicateCount: 0, maxArtistShare: 0, ils: 0, seedSimilarity: 0, epc: 0 };
+
+    let polluted = 0;
+    const keys = new Set();
+    let duplicates = 0;
+    const artistCounts = new Map();
+
+    for (const t of list) {
+      if (!isCleanTrack(t, opts)) polluted++;
+      const k = trackDedupKey(t);
+      if (keys.has(k)) duplicates++;
+      else keys.add(k);
+      const a = (t.artistIds && t.artistIds[0]) || primaryArtistKey(t) || t.uri;
+      artistCounts.set(a, (artistCounts.get(a) || 0) + 1);
+    }
+
+    let maxArtist = 0;
+    for (const cnt of artistCounts.values()) if (cnt > maxArtist) maxArtist = cnt;
+
+    // Intra-List Similarity (ILS) via vibe cosine similarity
+    let simSum = 0, pairs = 0;
+    for (let i = 0; i < n; i++) {
+      for (let j = i + 1; j < n; j++) {
+        simSum += cosineSimVibe(list[i], list[j]);
+        pairs++;
+      }
+    }
+    const ils = pairs ? simSum / pairs : 1;
+
+    // Seed-to-List Similarity
+    const model = fitVibeModel(seedTracks.length ? seedTracks : list.slice(0, 1));
+    const seedSimilarity = list.reduce((s, t) => s + vibeGate(t, model, 2.25), 0) / n;
+
+    // Expected Popularity Complement (EPC@K, popularity-debiased novelty)
+    let epcNum = 0, epcDen = 0;
+    for (let k = 0; k < n; k++) {
+      const disc = 1 / Math.log2(k + 2);
+      const popNorm = fin(list[k].popularity) ? clamp(list[k].popularity / 100, 0, 1) : 0.5;
+      epcNum += disc * (1 - popNorm);
+      epcDen += disc;
+    }
+
+    return {
+      count: n,
+      pollutionRate: Number((polluted / n).toFixed(3)),
+      duplicateCount: duplicates,
+      maxArtistShare: Number((maxArtist / n).toFixed(3)),
+      ils: Number(ils.toFixed(3)),
+      seedSimilarity: Number(seedSimilarity.toFixed(3)),
+      epc: epcDen ? Number((epcNum / epcDen).toFixed(3)) : 0,
+    };
+  }
+
+  function createQueue({ concurrency = 4, minIntervalMs = 300 } = {}) {
+    let running = 0;
+    let lastStart = 0;
+    let coolUntil = 0;
+    const pending = [];
+
+    const pump = () => {
+      while (running < concurrency && pending.length) {
+        const now = Date.now();
+        const wait = Math.max(coolUntil - now, lastStart + minIntervalMs - now);
+        if (wait > 0) {
+          setTimeout(pump, Math.min(wait, 2147483647));
+          return;
+        }
+        const job = pending.shift();
+        running++;
+        lastStart = Date.now();
+        Promise.resolve().then(job.fn)
+          .then(job.resolve, job.reject)
+          .finally(() => {
+            running--;
+            pump();
+          });
+      }
+    };
+
+    return {
+      run: (fn) => new Promise((resolve, reject) => { pending.push({ fn, resolve, reject }); pump(); }),
+      backoff: (ms) => { coolUntil = Math.max(coolUntil, Date.now() + Math.max(ms, 500)); },
+    };
+  }
+
+  return {
+    MODES,
+    EDGE_TAU,
+    VARIOUS_ARTISTS_ID,
+    normalizeTitle,
+    trackDedupKey,
+    trackIdFromUri,
+    artistIdFromUri,
+    extractETI,
+    toSuperGenres,
+    available,
+    isCleanTrack,
+    dedupeCandidates,
+    extractVibeVector,
+    fitVibeModel,
+    vibeGate,
+    MusicGraph,
+    computeBetaAdapt,
+    selectMMR,
+    crawl,
+    evaluatePlaylist,
+    createQueue,
+  };
+})();
+
+
+// Spicetify transport adapter for DJMixCrawler v2 (Zero User Playlists).
+// Uses ONLY musical/editorial Spotify signals:
+// - Spicetify.GraphQL Pathfinder (queryArtistOverview, queryArtistDiscographyAlbums/Singles, getAlbum, queryTrackCreditsGroupedModal)
+// - Spicetify.CosmosAsync + Bearer-token Web API fallback (tracks, artists, albums)
+// - Platform.PlaylistAPI ONLY when the user explicitly supplies their own playlist as a seed.
+const DJMixCrawlerAdapter = (() => {
+  const VARIOUS_ARTISTS_ID = "spotify:artist:0LyfQWJT6nXafLPZqxe9Of";
+  const CREDITS_CACHE_PREFIX = "djm-credits-v3:";
+  const CREDITS_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+  const PRODUCER_ROLE_RE = /\b(produced by|producer|co-?producer|executive\s+producer|productor|produtor|producteur|produzent|beatmaker)\b/i;
+  const WRITER_ROLE_RE = /\b(written by|writer|songwriter|composer|lyricist|compositor|autor|auteur)\b/i;
+
+  let blockedUntil = 0;
+  function checkQuota(response) {
+    const error = response?.errors?.[0] || response?.error || response;
+    const status = [response?.status, error?.status, error?.extensions?.http?.status, response?.response?.status, error?.code].some(n => Number(n) === 429);
+    if (status || /rate[ _-]*limit|too many requests|\b429\b/i.test([error?.message, error?.extensions?.code].join(" "))) {
+      const headers = response?.headers || response?.response?.headers || error?.headers;
+      const raw = headers?.get?.("Retry-After") ?? headers?.["retry-after"] ?? headers?.["Retry-After"];
+      const ms = Number.isFinite(Number(raw)) ? Number(raw) * 1000 : Date.parse(raw) - Date.now();
+      blockedUntil = Math.max(blockedUntil, Date.now() + (ms > 0 ? ms : 30000));
+    }
+    const seconds = Math.ceil((blockedUntil - Date.now()) / 1000);
+    if (seconds > 0) throw Error(`Spotify request limit reached. Try again in ${seconds}s.`);
+  }
+
+  function create({ Spicetify, Core, Crawler, audioFeatures, getToken, log = () => {} }) {
+    const Platform = Spicetify.Platform;
+    const spQueue = Crawler.createQueue({ concurrency: 4, minIntervalMs: 260 });
+    const mem = new Map();
+    const diag = { calls: 0, ok: 0, failures: 0, creditsRequested: 0, creditsFound: 0, errors: [] };
+
+    const durations = [];
+    async function request(operation) {
+      checkQuota();
+      const start = Date.now();
+      diag.calls++;
+      try {
+        const result = await operation();
+        checkQuota(result);
+        return result;
+      } catch (error) {
+        checkQuota(error);
+        throw error;
+      } finally {
+        durations.push(Date.now() - start);
+      }
+    }
+
+    const recordErr = (tag, detail) => {
+      diag.failures++;
+      if (diag.errors.length < 15) diag.errors.push(`${tag}: ${detail}`);
+    };
+
+    const cached = async (key, fn) => {
+      if (mem.has(key)) return mem.get(key);
+      const failures = diag.failures;
+      const val = await fn();
+      if (diag.failures === failures && val && (!Array.isArray(val) || val.length)) mem.set(key, val);
+      return val;
+    };
+
+    function readLocalCache(key) {
+      try {
+        const raw = typeof localStorage !== "undefined" ? localStorage.getItem(CREDITS_CACHE_PREFIX + key) : null;
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.ts && Date.now() - parsed.ts < CREDITS_TTL_MS) return parsed.data;
+      } catch { /* ignore */ }
+      return null;
+    }
+
+    function writeLocalCache(key, data) {
+      try {
+        if (typeof localStorage !== "undefined") {
+          localStorage.setItem(CREDITS_CACHE_PREFIX + key, JSON.stringify({ ts: Date.now(), data }));
+        }
+      } catch { /* ignore quota */ }
+    }
+
+    async function cosmosGet(url) {
+      return spQueue.run(async () => {
+        if (Spicetify.CosmosAsync?.get) {
+          for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+              const res = await request(() => Spicetify.CosmosAsync.get(url));
+              const status = res?.status || res?.error?.status;
+              if (res && !res.error && !(typeof status === "number" && status >= 400)) {
+                diag.ok++;
+                return res;
+              }
+              recordErr("cosmos", `${status || "err"} ${url.slice(0, 64)}`);
+              break;
+            } catch (e) {
+              checkQuota(e);
+              recordErr("cosmos-throw", `${e?.message || e} ${url.slice(0, 64)}`);
+              if (attempt < 1) await new Promise((r) => setTimeout(r, 350));
+            }
+          }
+        }
+        if (getToken && typeof fetch === "function" && url.startsWith("https://api.spotify.com/")) {
+          try {
+            checkQuota();
+            const tok = await getToken(false);
+            if (tok) {
+              const r = await request(() => fetch(url, { headers: { Authorization: `Bearer ${tok}` } }));
+              if (r.ok) {
+                const json = await r.json();
+                diag.ok++;
+                return json;
+              }
+              recordErr("fetch", `${r.status} ${url.slice(0, 64)}`);
+            }
+          } catch (e) {
+            checkQuota(e);
+            recordErr("fetch-throw", `${e?.message || e} ${url.slice(0, 64)}`);
+          }
+        }
+        return null;
+      });
+    }
+
+    function findGqlDef(...names) {
+      const defs = Spicetify.GraphQL?.Definitions;
+      if (!defs) return null;
+      for (const n of names) if (defs[n]) return defs[n];
+      const lower = names.map((x) => x.toLowerCase());
+      for (const k of Object.keys(defs)) if (lower.includes(k.toLowerCase())) return defs[k];
+      return null;
+    }
+
+    async function gqlCall(defNames, variables, context) {
+      const def = findGqlDef(...defNames);
+      if (!def || !Spicetify.GraphQL?.Request) {
+        recordErr("gql-missing", defNames.join("|"));
+        return null;
+      }
+      return spQueue.run(async () => {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const res = await request(() => context
+              ? Spicetify.GraphQL.Request(def, variables, context)
+              : Spicetify.GraphQL.Request(def, variables));
+            if (res?.data) {
+              diag.ok++;
+              return res.data;
+            }
+            const errMsg = res?.errors?.[0]?.message || res?.error?.message || "no-data";
+            recordErr("gql", `${def.name || defNames[0]}: ${errMsg}`);
+            return null;
+          } catch (e) {
+            checkQuota(e);
+            recordErr("gql-throw", `${def.name || defNames[0]}: ${e?.message || e}`);
+            if (attempt < 1) await new Promise((r) => setTimeout(r, 350));
+          }
+        }
+        return null;
+      });
+    }
+
+    function normArtistUri(a) {
+      if (!a) return null;
+      if (a.uri && /^spotify:artist:[a-zA-Z0-9]+$/.test(a.uri)) return a.uri;
+      if (a.id && /^[a-zA-Z0-9]{22}$/.test(a.id)) return `spotify:artist:${a.id}`;
+      return null;
+    }
+
+    function parseYearFromRelease(obj) {
+      if (!obj) return null;
+      if (typeof obj.year === "number" && obj.year > 1900 && obj.year < 2100) return obj.year;
+      const iso = obj.isoString || obj.releaseDate?.isoString || obj.release_date || obj.date?.isoString || "";
+      if (iso) {
+        const y = Number(String(iso).slice(0, 4));
+        if (Number.isFinite(y) && y > 1900 && y < 2100) return y;
+      }
+      if (typeof obj.date?.year === "number" && obj.date.year > 1900 && obj.date.year < 2100) return obj.date.year;
+      return null;
+    }
+
+    function normTrack(raw, albumCtx = null) {
+      if (!raw) return null;
+      const t = raw.track || raw.itemV2?.data || raw;
+      const uri = t.uri;
+      if (!uri || !/^spotify:track:[a-zA-Z0-9]+$/.test(uri)) return null;
+      if (!Crawler.available(raw) || !Crawler.available(t)) return null;
+
+      const rawArtists = [
+        ...(Array.isArray(t.artists?.items) ? t.artists.items : Array.isArray(t.artists) ? t.artists : []),
+        ...(Array.isArray(t.firstArtist?.items) ? t.firstArtist.items : []),
+        ...(Array.isArray(t.otherArtists?.items) ? t.otherArtists.items : []),
+        ...(Array.isArray(t.artistsWithRoles?.items) ? t.artistsWithRoles.items.map((x) => x.artist || x) : []),
+      ];
+      const seenA = new Set();
+      const artists = [];
+      const artistIds = [];
+      for (const item of rawArtists) {
+        const a = item?.artist || item;
+        if (!a) continue;
+        const aUri = normArtistUri(a);
+        const aName = a.profile?.name || a.name || "";
+        const dedupKey = aUri || aName.toLowerCase();
+        if (!dedupKey || seenA.has(dedupKey)) continue;
+        seenA.add(dedupKey);
+        if (aName) artists.push(aName);
+        if (aUri) artistIds.push(aUri);
+      }
+
+      const durMs = t.duration?.totalMilliseconds ?? t.duration?.milliseconds ?? t.duration_ms ?? null;
+      const albObj = t.albumOfTrack || t.album || albumCtx || {};
+      const yr = parseYearFromRelease(albObj) ?? parseYearFromRelease(t.release) ?? albumCtx?.year ?? null;
+      const albTypeRaw = albObj.type || albObj.album_type || albumCtx?.type || "";
+      const albumType = albTypeRaw ? String(albTypeRaw).toLowerCase() : null;
+      const albumName = albObj.name || albumCtx?.name || "";
+      const albumUri = albObj.uri || albumCtx?.uri || "";
+      const label = albObj.label || albumCtx?.label || null;
+      const albumArtistIds = (albObj.artists?.items || albObj.artists || albumCtx?.artistIds || [])
+        .map((a) => (typeof a === "string" ? a : normArtistUri(a)))
+        .filter(Boolean);
+
+      const playcount = Number(t.playcount);
+      const pop = typeof t.popularity === "number" && Number.isFinite(t.popularity)
+        ? t.popularity
+        : (Number.isFinite(playcount) && playcount > 0 ? Math.max(5, Math.min(100, Math.round(Math.log10(playcount) * 11))) : null);
+
+      const explicit = typeof t.explicit === "boolean"
+        ? t.explicit
+        : (t.contentRating?.label === "EXPLICIT" ? true : (t.contentRating?.label === "NONE" ? false : null));
+
+      const attr = raw.playlistAudioAttributes || t.playlistAudioAttributes || raw.audioAttributes || t.audioAttributes || null;
+      const cam = Core.parseCamelot(attr?.key?.camelotKey) || Core.parseCamelot(t.key?.camelotKey);
+
+      return {
+        uri,
+        title: t.name || "",
+        artists,
+        artistIds,
+        album: albumUri || albumName,
+        albumName,
+        albumType,
+        albumArtistIds,
+        label,
+        explicit,
+        durationMs: durMs,
+        year: yr,
+        popularity: pop,
+        isrc: t.external_ids?.isrc || t.isrc || null,
+        bpm: attr?.bpm || t.bpm || null,
+        cam,
+        keySource: cam ? "v2" : null,
+      };
+    }
+
+    function extractReleases(groupItems, fallbackType = null) {
+      const out = [];
+      for (const item of groupItems || []) {
+        const list = item?.releases?.items || (item?.uri ? [item] : []);
+        for (const r of list) {
+          if (!r?.uri || !/^spotify:album:[a-zA-Z0-9_]+$/.test(r.uri)) continue;
+          const rType = String(r.type || fallbackType || "").toLowerCase();
+          if (rType === "compilation") continue;
+          const rArtists = (r.artists?.items || r.artists || []).map(normArtistUri).filter(Boolean);
+          if (rArtists.includes(VARIOUS_ARTISTS_ID)) continue;
+          const rNames = (r.artists?.items || r.artists || []).map((a) => a.profile?.name || a.name || "");
+          if (rNames.some((n) => /^various artists$/i.test(n))) continue;
+          out.push({
+            uri: r.uri,
+            name: r.name || "",
+            type: rType || "album",
+            label: r.label || null,
+            year: parseYearFromRelease(r),
+            totalTracks: r.tracks?.totalCount ?? r.total_tracks ?? null,
+            artistIds: rArtists,
+          });
+        }
+      }
+      return out;
+    }
+
+    const adapter = {
+      getDiagnostics: () => ({
+        ...diag, errors: [...diag.errors],
+        p95Ms: durations.slice().sort((a,b)=>a-b)[Math.ceil(durations.length * 0.95) - 1] ?? null,
+      }),
+
+      getTrack: (uri) => cached(`tr:${uri}`, async () => {
+        const data = await gqlCall(["getTrack", "fetchTrack"], { uri });
+        if (!Crawler.available(data?.trackUnion || data?.track)) return null;
+        const gqlTr = normTrack(data?.trackUnion || data?.track);
+        if (gqlTr && gqlTr.artistIds.length) return gqlTr;
+        const id = Crawler.trackIdFromUri(uri);
+        if (id) {
+          const web = await cosmosGet(`https://api.spotify.com/v1/tracks/${id}`);
+          const webTr = normTrack(web);
+          if (webTr) {
+            return gqlTr
+              ? {
+                  ...gqlTr,
+                  ...webTr,
+                  artists: webTr.artists.length ? webTr.artists : gqlTr.artists,
+                  artistIds: webTr.artistIds.length ? webTr.artistIds : gqlTr.artistIds,
+                }
+              : webTr;
+          }
+        }
+        return gqlTr || null;
+      }),
+
+      getArtistGraph: (artistUri) => cached(`art:${artistUri}`, async () => {
+        const id = Crawler.artistIdFromUri(artistUri);
+        let data = await gqlCall(["queryArtistOverview"], { uri: artistUri, locale: "", includePrerelease: false, preReleaseV2: false, includeMusicVideoPreviews: false });
+        if (!data?.artistUnion) {
+          data = await gqlCall(["queryArtistOverview"], { uri: artistUri, locale: "" });
+        }
+        const u = data?.artistUnion;
+        let name = u?.profile?.name || "";
+        let genres = (u?.profile?.genres?.items || []).map(g => g.name || g).filter(g => typeof g === "string");
+        let followers = u?.stats?.followers ?? null;
+        let topTracks = (u?.discography?.topTracks?.items || [])
+          .map((it) => normTrack(it.track || it))
+          .filter(Boolean);
+        let relatedArtists = (u?.relatedContent?.relatedArtists?.items || [])
+          .map((raw) => {
+            const a = raw?.artist || raw;
+            const uri = normArtistUri(a);
+            return uri ? { uri, name: a?.profile?.name || a?.name || "", weight: 0.85 } : null;
+          })
+          .filter(Boolean);
+
+        // Discography albums + singles ONLY (no compilations, no discoveredOn, no user playlists)
+        const albums = [
+          ...extractReleases(u?.discography?.albums?.items, "album"),
+          ...extractReleases(u?.discography?.singles?.items, "single"),
+          ...extractReleases(u?.discography?.popularReleasesAlbums?.items, "album"),
+        ];
+        const appearsOn = extractReleases(u?.relatedContent?.appearsOn?.items, "album");
+
+        // Supplement with Web API /v1/artists/{id} for genres/followers/fallback metadata
+        if (id && (!name || !topTracks.length)) {
+          const webArt = await cosmosGet(`https://api.spotify.com/v1/artists/${id}`);
+          if (webArt) {
+            if (!name && webArt.name) name = webArt.name;
+            if (Array.isArray(webArt.genres) && webArt.genres.length) genres = webArt.genres;
+            if (followers == null && typeof webArt.followers?.total === "number") followers = webArt.followers.total;
+          }
+          if (!topTracks.length) {
+            const webTop = await cosmosGet(`https://api.spotify.com/v1/artists/${id}/top-tracks?market=from_token`)
+              || await cosmosGet(`https://api.spotify.com/v1/artists/${id}/top-tracks`);
+            topTracks = (webTop?.tracks || []).map((t) => normTrack(t)).filter(Boolean);
+          }
+          if (!albums.length) {
+            const webAlb = await cosmosGet(`https://api.spotify.com/v1/artists/${id}/albums?include_groups=album,single&limit=10`);
+            for (const a of extractReleases(webAlb?.items || [], null)) albums.push(a);
+          }
+        }
+
+        if (!name && !topTracks.length && !relatedArtists.length && !albums.length) return null;
+        return {
+          uri: artistUri,
+          name,
+          genres,
+          followers,
+          topTracks,
+          relatedArtists,
+          albums,
+          appearsOn,
+        };
+      }),
+
+      getAlbumTracks: (albumUri) => cached(`alb:${albumUri}`, async () => {
+        const data = await gqlCall(["getAlbum", "queryAlbumTracks"], { uri: albumUri, locale: "", offset: 0, limit: 50 }, { persistCache: true });
+        const u = data?.albumUnion;
+        if (u) {
+          const albType = String(u.type || "album").toLowerCase();
+          if (albType === "compilation") return { uri: albumUri, type: "compilation", tracks: [] };
+          const albArtists = (u.artists?.items || []).map(normArtistUri).filter(Boolean);
+          if (albArtists.includes(VARIOUS_ARTISTS_ID)) return { uri: albumUri, type: "compilation", tracks: [] };
+          const ctx = {
+            uri: albumUri,
+            name: u.name || "",
+            type: albType,
+            label: u.label || null,
+            year: parseYearFromRelease(u),
+            artistIds: albArtists,
+          };
+          const items = u.tracksV2?.items || u.tracks?.items || [];
+          const tracks = items.map((it) => normTrack(it.track || it, ctx)).filter(Boolean);
+          return { ...ctx, tracks };
+        }
+        const id = String(albumUri || "").split(":")[2];
+        if (id) {
+          const web = await cosmosGet(`https://api.spotify.com/v1/albums/${id}`);
+          if (web) {
+            const albType = String(web.album_type || "album").toLowerCase();
+            if (albType === "compilation") return { uri: albumUri, type: "compilation", tracks: [] };
+            const albArtists = (web.artists || []).map(normArtistUri).filter(Boolean);
+            if (albArtists.includes(VARIOUS_ARTISTS_ID)) return { uri: albumUri, type: "compilation", tracks: [] };
+            const ctx = {
+              uri: albumUri,
+              name: web.name || "",
+              type: albType,
+              label: web.label || null,
+              year: parseYearFromRelease(web),
+              artistIds: albArtists,
+            };
+            const tracks = (web.tracks?.items || []).map((t) => normTrack(t, ctx)).filter(Boolean);
+            return { ...ctx, tracks };
+          }
+        }
+        return { uri: albumUri, type: "album", tracks: [] };
+      }),
+
+      getTrackCredits: (trackUriOrId) => cached(`cr:${trackUriOrId}`, async () => {
+        const id = Crawler.trackIdFromUri(trackUriOrId) || trackUriOrId;
+        if (!id) return [];
+        diag.creditsRequested++;
+        const hit = readLocalCache(id);
+        if (hit?.length) { diag.creditsFound++; return hit; }
+
+        const uri = `spotify:track:${id}`;
+        const data = await gqlCall(
+          ["queryTrackCreditsGroupedModal", "queryTrackCredits", "getTrackCredits"],
+          { trackUri: uri, uri, contributorsLimit: 100, contributorsOffset: 0 }
+        );
+        const credits = [];
+        const groups = data?.trackUnion?.credits?.roleCredits
+          || data?.track?.credits?.roleCredits
+          || data?.trackCredits?.roleCredits
+          || data?.credits?.roleCredits
+          || [];
+        const seen = new Map();
+        const list = x => Array.isArray(x) ? x : x?.items || [];
+        function add(entry, label) {
+          const person = entry?.artist || entry?.contributor || entry;
+          const name = person?.profile?.name || person?.name || entry?.name;
+          const roleName = String(label?.name || label?.title || label?.role || label || "").replace(/_/g, " ");
+          const role = PRODUCER_ROLE_RE.test(roleName) ? "producer" : WRITER_ROLE_RE.test(roleName) ? "writer" : null;
+          const key = role + ":" + name;
+          if (!role || !name) return;
+          const uri = normArtistUri(person) || normArtistUri(person?.reference) || normArtistUri(entry) || normArtistUri(entry?.reference);
+          if (seen.has(key)) {
+            seen.get(key).uri ??= uri;
+            return;
+          }
+          const credit = { role, name, uri };
+          seen.set(key, credit);
+          credits.push(credit);
+        }
+        for (const grp of list(groups)) {
+          for (const entry of list(grp.artists || grp.contributors || grp.items)) add(entry, grp.roleTitle || grp.role);
+        }
+        for (const entry of list(data?.trackUnion?.creditsTrait?.contributors)) {
+          add(entry, entry.role || entry.roleTitle);
+          for (const role of list(entry.roles)) add(entry, role);
+        }
+        if (credits.length) { diag.creditsFound++; writeLocalCache(id, credits); }
+        return credits;
+      }),
+
+      // Only used when the user explicitly picks one of their own playlists as a seed
+      getPlaylistTracks: async playlistUri => {
+        let contents;
+        try {
+          const read = extra => spQueue.run(() => request(() =>
+            Platform.PlaylistAPI.getContents(playlistUri, { offset: 0, limit: 10000, filter: "", ...extra })));
+          try {
+            contents = await read({ trackExtensions: [222] });
+          } catch (e) {
+            checkQuota(e);
+            contents = await read({});
+          }
+          if (contents?.items) diag.ok++;
+        } catch (e) {
+          checkQuota(e);
+          recordErr("pl-api", e.message);
+        }
+        let items = contents?.items, totalTracks = contents?.totalLength;
+        if (!Array.isArray(items) || items.length !== totalTracks || (contents.offset ?? 0) !== 0) {
+          // Never combine pages from potentially different revisions.
+          const data = await gqlCall(["fetchPlaylist"], { uri: playlistUri, offset: 0, limit: 10000 });
+          items = data?.playlistV2?.content?.items;
+          totalTracks = data?.playlistV2?.content?.totalCount;
+        }
+        if (!Array.isArray(items) || items.length !== totalTracks) throw Error("Incomplete seed playlist. Reload and try again.");
+        const uris = items.map(i => (i?.track || i?.itemV2?.data || i)?.uri);
+        if (uris.some(uri => !uri)) throw Error("Some seed entries could not be identified.");
+        return { totalTracks, readCount: items.length, uris, tracks: items.map(it => normTrack(it)).filter(Boolean) };
+      },
+
+      enrichAudioFeatures: async (trackIds) => {
+        const unique = [...new Set((trackIds || []).filter(Boolean))];
+        if (!unique.length || !audioFeatures) return {};
+        const out = {};
+        try {
+          const { features } = await audioFeatures(unique);
+          for (const id of unique) {
+            const a = features?.[id];
+            if (!a) continue;
+            out[id] = {
+              bpm: a.tempo ?? null, cam: Core.camelot(a.key, a.mode), keySource: "v1",
+              energy: a.energy ?? null, danceability: a.danceability ?? null, valence: a.valence ?? null,
+              acousticness: a.acousticness ?? null, instrumentalness: a.instrumentalness ?? null,
+              speechiness: a.speechiness ?? null, loudness: a.loudness ?? null, liveness: a.liveness ?? null,
+              timeSignature: a.time_signature ?? null,
+            };
+          }
+        } catch (e) {
+          checkQuota(e);
+          recordErr("audio", e.message);
+        }
+        return out;
+      },
+    };
+    return adapter;
+  }
+
+  return { create, VARIOUS_ARTISTS_ID };
+})();
+
+
 // Keep extension styles local to the confirmation and transient progress strip.
 const DJMixUI = (() => {
   const style = document.createElement("style");
   style.textContent = `
-dialog.djm-confirm,.djm-progress{box-sizing:border-box;background:#242424;color:#fff;border:1px solid #ffffff14;box-shadow:0 18px 64px #0009;font-family:inherit}
-dialog.djm-confirm{margin:auto;padding:26px;width:min(474px,calc(100vw - 28px));max-height:90vh;border-radius:16px;overflow:auto}
+dialog.djm-confirm,.djm-progress{box-sizing:border-box;background:linear-gradient(155deg,#20332b,#1d1d1d 24%,#1d1d1d);color:#fff;border:1px solid #ffffff14;box-shadow:0 18px 64px #0009;font-family:inherit}
+dialog.djm-confirm{margin:auto;padding:22px;width:min(496px,calc(100vw - 28px));max-height:90vh;border-radius:16px;overflow:auto}
 .djm-confirm::backdrop{background:#000b;backdrop-filter:blur(4px)}
 .djm-confirm .djm-brand,.djm-progress{display:flex;align-items:center;gap:10px}
-.djm-confirm .djm-brand{color:#48e782;font-size:14px;font-weight:700}
+.djm-confirm .djm-brand{letter-spacing:.25px;color:#48e782;font-size:14px;font-weight:700}
 .djm-confirm .djm-disc,.djm-progress .djm-disc{display:block;flex:none;width:24px;height:24px;border-radius:50%;background:radial-gradient(circle,#171717 8%,#45e783 10% 33%,transparent 35%),repeating-radial-gradient(circle,transparent 0 3px,#ffffff30 3px 4px),conic-gradient(#111,#666,#111,#555,#111);box-shadow:0 0 0 1px #ffffff50}
 .djm-confirm h2{font-family:inherit;font-weight:800;font-size:26px;line-height:1.18;margin:18px 0 6px;letter-spacing:-.6px;color:white}
 .djm-confirm .djm-name,.djm-progress small{display:block;font-size:14px;color:#c4c4c4;overflow-wrap:anywhere;line-height:1.45}
-.djm-confirm label{display:flex;align-items:center;justify-content:space-between;font-size:14px;font-weight:700;margin:16px 0 12px}
-.djm-confirm select{background:#161616;color:white;font:inherit;border:1px solid #696969;padding:8px 12px;border-radius:8px;cursor:pointer;color-scheme:dark}
+.djm-confirm label{gap:10px;display:flex;align-items:center;justify-content:space-between;font-size:14px;font-weight:700;margin:16px 0 12px}
+.djm-confirm select{max-width:62%;text-overflow:ellipsis;background:#161616;color:white;font:inherit;border:1px solid #696969;padding:8px 12px;border-radius:8px;cursor:pointer;color-scheme:dark}
 .djm-confirm table{width:100%;font-size:14px;font-variant-numeric:tabular-nums;border-collapse:collapse}
 .djm-confirm :is(th,td){color:#c9c9c9;text-align:right;padding:5px 0}
 .djm-confirm :is(th,td):first-child{text-align:left}
@@ -1576,7 +5150,7 @@ dialog.djm-confirm{margin:auto;padding:26px;width:min(474px,calc(100vw - 28px));
 .djm-confirm li small,.djm-confirm li>i{color:#bcbcbc;font-size:12px;font-style:normal;font-variant-numeric:tabular-nums}
 .djm-confirm li b{background:#214434;color:#7ff5ab;padding:2px 6px;font-size:12px;border-radius:4px}
 .djm-confirm p{font-size:14px;line-height:1.5;margin:14px 0 16px;color:#ccc}
-.djm-confirm footer{position:sticky;bottom:0;background:#242424;box-shadow:0 12px 0 12px #242424;display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:8px}
+.djm-confirm footer{position:sticky;bottom:0;background:#1d1d1d;box-shadow:0 12px 0 12px #1d1d1d;display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:8px}
 .djm-confirm button{cursor:pointer;font-family:inherit;font-size:14px;font-weight:700;border:0;background:transparent;color:white;border-radius:30px;padding:12px 20px;min-height:44px}
 .djm-confirm button:last-child{color:#051309;background:#1ed760}
 .djm-confirm button:hover{background:#383838}
@@ -1592,9 +5166,20 @@ dialog.djm-confirm{margin:auto;padding:26px;width:min(474px,calc(100vw - 28px));
   .djm-confirm ol{margin-top:10px;padding:2px 10px}
   .djm-confirm li{gap:8px;padding:8px 0}
   .djm-confirm p{margin:14px 0 16px}
-  .djm-confirm button{padding:10px 14px}
+  .djm-confirm button{padding:9px 11px}
+  .djm-confirm footer{gap:4px}
+  .djm-confirm select{font-size:13px;padding:8px}
+  .djm-confirm .djm-name{font-size:13px}
 }
-@media(max-height:720px){
+@media(max-height:930px){
+  dialog.djm-confirm{padding:18px 22px}
+  .djm-confirm h2{margin-top:10px;font-size:23px}
+  .djm-confirm li{padding:6px 0}
+  .djm-confirm label{margin:10px 0}
+  .djm-confirm :is(th,td){padding:3px 0}
+  .djm-confirm p{margin:10px 0;font-size:13px}
+}
+@media(max-height:760px){
   .djm-confirm ol{display:flex;gap:8px;padding:10px}
   .djm-confirm li{flex:1;min-width:0;padding:0}
   .djm-confirm li+li{border:0}
@@ -1650,7 +5235,8 @@ dialog.djm-confirm{margin:auto;padding:26px;width:min(474px,calc(100vw - 28px));
     table.setAttribute("aria-label", "Mix comparison");
     const pct = (x) => Math.round(x * 100) + "%";
     const metrics = [
-      ["Fluidity", (r) => r.fluidityScore != null ? r.fluidityScore + "/100" : "—"],
+      ["Energy arc fit", r => r.arcFit == null ? "—" : r.arcFit + "/100"],
+      ["Transition estimate", (r) => r.fluidityScore != null ? r.fluidityScore + "/100" : "—"],
       ["Compatible keys", (r) => r.keyPairs ? pct(1 - r.off / r.keyPairs) : "—"],
       ["Tempo jumps > 6%", (r) => r.bpmPairs ? r.badBpmJumps + " / " + r.bpmPairs : "—"],
       ["Avg. energy change", (r) => r.meanEnergyStep == null ? "—" : pct(r.meanEnergyStep)],
@@ -1693,7 +5279,7 @@ dialog.djm-confirm{margin:auto;padding:26px;width:min(474px,calc(100vw - 28px));
 
     const actions = element("footer");
     const label = review ? (review.existing ? "Apply mix" : "Create copy") :
-      action === "Restore previous order" ? "Restore order" : action;
+      action.startsWith("Create ") ? "Create playlist" : action.startsWith("Restore ") ? "Restore order" : action;
     const cancel = element("button", "Cancel"), accept = element("button", label);
     let current = review?.first;
     let closed = false;
@@ -1707,6 +5293,12 @@ dialog.djm-confirm{margin:auto;padding:26px;width:min(474px,calc(100vw - 28px));
       }
       select.value = current.preset;
       field.append(select);
+      const vibeField = element("label", "Group by vibe");
+      const vibeBox = document.createElement("input");
+      vibeBox.type = "checkbox";
+      vibeBox.checked = !!current.groupByVibe;
+      vibeBox.style.cssText = "width:18px;height:18px;accent-color:#1ed760;cursor:pointer";
+      vibeField.append(vibeBox);
       const preview = element("div");
       const status = element("small", "", "djm-status");
       status.setAttribute("role", "status");
@@ -1714,7 +5306,8 @@ dialog.djm-confirm{margin:auto;padding:26px;width:min(474px,calc(100vw - 28px));
         if (!dna || !dna.hasData) return null;
         const box = element("div", "", "djm-dna");
         const top = element("div", "", "djm-dna-top");
-        const arcTag = activePreset === "auto" ? `Auto → ${presets[dna.recommendedPreset] || "Journey"}` : (presets[activePreset] || activePreset);
+        const recommended = dna.recommendedPreset === "journey" && count > 60 ? "Cycles" : presets[dna.recommendedPreset];
+        const arcTag = activePreset === "auto" ? `Auto → ${recommended || "Journey"}` : (presets[activePreset] || activePreset);
         top.append(element("span", `${dna.mixProfileLabel} · ${arcTag}`, "djm-dna-pill"));
         const bpmStr = dna.medianBpm ? `${Math.round(dna.medianBpm)} BPM${dna.bpmIqr ? ` (IQR ${Math.round(dna.bpmIqr)})` : ""}` : "";
         top.append(element("span", [bpmStr, dna.mood].filter(Boolean).join(" · "), "djm-dna-meta"));
@@ -1730,40 +5323,44 @@ dialog.djm-confirm{margin:auto;padding:26px;width:min(474px,calc(100vw - 28px));
       }
       function render() {
         const card = dnaCard(review.dna, current.preset);
-        const nodes = [comparison(review.before, current.report), opening(current.opening, current.cues)];
+        const nodes = [comparison(current.before || review.before, current.report), opening(current.opening, current.cues)];
         if (card) nodes.unshift(card);
         preview.replaceChildren(...nodes);
         const manual = (current.cues || []).filter((c) => c.manual);
         const hint = manual.length
           ? ` Spotify Mix tip: ${manual.length} transition${manual.length === 1 ? "" : "s"} best tuned manually (e.g. #${manual[0].index}→#${manual[0].index + 1}: ${manual[0].preset} ${manual[0].bars}b).`
-          : " All transitions fit Spotify Mix auto-blends.";
-        status.textContent = "Based on available data." + hint;
+          : " Suggestions only. Spotify controls playback.";
+        const c = current.report.coverage;
+        status.textContent = (c ? `Data (${c.total} tracks) · BPM ${c.tempo} · Key ${c.key} · Cues ${c.cues} · Vocals ${c.vocal} · Mixability ${c.mixability}.` : "") + hint;
       }
       render();
-      select.onchange = async () => {
+      const recalc = async () => {
         if (select.disabled || closed) return;
-        select.disabled = accept.disabled = true;
+        select.disabled = vibeBox.disabled = accept.disabled = true;
         status.textContent = "Updating preview…";
         accept.textContent = "Calculating…";
         try {
-          const next = await review.calculate(select.value);
+          const next = await review.calculate(select.value, vibeBox.checked);
           if (closed) return;
           current = next;
           render();
         } catch {
           if (closed) return;
           select.value = current.preset;
+          vibeBox.checked = !!current.groupByVibe;
           status.textContent = "Could not update. Showing the previous mix.";
         } finally {
           if (!closed) {
-            select.disabled = accept.disabled = false;
+            select.disabled = vibeBox.disabled = accept.disabled = false;
             accept.textContent = label;
           }
         }
       };
-      dialog.append(field, preview, status);
+      select.onchange = recalc;
+      vibeBox.onchange = recalc;
+      dialog.append(field, vibeField, preview, status);
     }
-    dialog.append(element("p", review && !review.existing ? "Your original playlist stays unchanged." :
+    dialog.append(element("p", action.startsWith("Create ") ? "Your original playlist stays unchanged." :
       "This changes the order for everyone. Avoid edits until the update finishes."));
     cancel.onclick = () => dialog.close();
     accept.onclick = () => { if (!accept.disabled) dialog.close("apply"); };
@@ -1780,7 +5377,117 @@ dialog.djm-confirm{margin:auto;padding:26px;width:min(474px,calc(100vw - 28px));
     });
   }
 
-  return { confirm, progress, clear };
+  function crawlerModal(initialSeeds, { defaultName = "", onClearSeeds } = {}) {
+    const dialog = element("dialog", "", "djm-confirm");
+    dialog.setAttribute("aria-label", "DJ Mix Seed Crawler");
+    const brand = element("div", "", "djm-brand");
+    brand.append(element("i", "", "djm-disc"), element("span", "DJ Mix · Seed Crawler"));
+    dialog.append(brand, element("h2", "Build playlist from seeds"));
+
+    let seeds = [...initialSeeds];
+    const seedWrap = element("div");
+    seedWrap.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;margin:10px 0 14px";
+    const typeTag = { track: "Track", artist: "Artist", playlist: "Playlist" };
+
+    const actions = element("footer");
+    const clearBtn = element("button", "Clear tray");
+    const cancel = element("button", "Cancel");
+    const accept = element("button", "Start crawl");
+
+    const renderSeeds = () => {
+      seedWrap.replaceChildren();
+      if (!seeds.length) {
+        seedWrap.append(element("small", "No seeds selected. Right-click any track, artist, or playlist to add seeds.", "djm-status"));
+        accept.disabled = true;
+        return;
+      }
+      accept.disabled = false;
+      seeds.forEach((s, idx) => {
+        const chip = element("span");
+        chip.style.cssText = "display:inline-flex;align-items:center;gap:6px;background:#191919;border:1px solid #ffffff22;border-radius:999px;padding:4px 10px;font-size:12px;color:#eee;max-width:100%";
+        const badge = element("b", typeTag[s.type] || s.type);
+        badge.style.cssText = "color:#7ff5ab;font-size:10px;text-transform:uppercase;letter-spacing:.4px";
+        const label = element("span", s.name || s.uri.split(":").pop());
+        label.style.cssText = "overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:180px";
+        const rm = element("button", "×");
+        rm.type = "button";
+        rm.setAttribute("aria-label", "Remove " + (s.name || s.uri));
+        rm.style.cssText = "min-height:0;padding:0 4px;font-size:15px;color:#aaa;background:transparent;border:0;cursor:pointer";
+        rm.onclick = () => { seeds.splice(idx, 1); renderSeeds(); };
+        chip.append(badge, label, rm);
+        seedWrap.append(chip);
+      });
+    };
+
+    const nameRow = element("label", "Playlist name");
+    const nameInput = document.createElement("input");
+    nameInput.type = "text";
+    nameInput.value = defaultName || `DJ Crawl — ${seeds[0]?.name || "Custom Mix"}`;
+    nameInput.style.cssText = "background:#161616;color:white;font:inherit;border:1px solid #696969;padding:8px 10px;border-radius:8px;width:58%;font-weight:400";
+    nameRow.append(nameInput);
+
+    const makeSelectRow = (labelText, options, value) => {
+      const row = element("label", labelText);
+      const sel = element("select");
+      for (const [val, txt] of options) {
+        const opt = element("option", txt);
+        opt.value = String(val);
+        sel.append(opt);
+      }
+      sel.value = String(value);
+      row.append(sel);
+      return { row, sel };
+    };
+
+    const roundsCtl = makeSelectRow("Crawl rounds", [[1, "1 round (fast)"], [2, "2 rounds"], [3, "3 rounds"], [4, "4 rounds (deep)"]], 3);
+    const sizeCtl = makeSelectRow("Target tracks", [[30, "30 tracks"], [50, "50 tracks"], [75, "75 tracks"], [100, "100 tracks"], [150, "150 tracks"]], 50);
+    const modeCtl = makeSelectRow("Discovery mode", [
+      ["tight", "Tight"],
+      ["balanced", "Balanced"],
+      ["deep", "Deep Cuts"],
+    ], "balanced");
+
+    const checkRow = (labelText, checked) => {
+      const row = element("label", labelText);
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.checked = checked;
+      box.style.cssText = "width:18px;height:18px;accent-color:#1ed760;cursor:pointer";
+      row.append(box);
+      return { row, box };
+    };
+    const incSeedsCtl = checkRow("Include seed tracks", true);
+    const autoMixCtl = checkRow("Order with DJ Mix", true);
+
+    const note = element("p", "Tight requires matching audio data and limits repeats. You can review a shorter result before creating it.");
+
+    clearBtn.onclick = () => { seeds = []; onClearSeeds?.(); renderSeeds(); };
+    cancel.onclick = () => dialog.close();
+    accept.onclick = () => { if (!accept.disabled) dialog.close("crawl"); };
+    actions.append(clearBtn, cancel, accept);
+
+    dialog.append(seedWrap, nameRow, roundsCtl.row, sizeCtl.row, modeCtl.row, incSeedsCtl.row, autoMixCtl.row, note, actions);
+    renderSeeds();
+    document.body.append(dialog);
+    return new Promise((resolve) => {
+      dialog.onclose = () => {
+        dialog.remove();
+        if (dialog.returnValue !== "crawl" || !seeds.length) return resolve(null);
+        resolve({
+          seeds,
+          name: nameInput.value.trim() || `DJ Crawl — ${seeds[0]?.name || "Custom Mix"}`,
+          rounds: Number(roundsCtl.sel.value),
+          targetSize: Number(sizeCtl.sel.value),
+          mode: modeCtl.sel.value,
+          includeSeeds: incSeedsCtl.box.checked,
+          autoMix: autoMixCtl.box.checked,
+        });
+      };
+      dialog.showModal();
+    });
+  }
+
+  return { confirm, crawlerModal, progress, clear };
 })();
 
 // Shared by DJ Mix, Undo and the Year column. Keep only the latest undo in memory.
@@ -1790,16 +5497,22 @@ const DJMixPlaylist = (() => {
   const busy = new Set();
   const id = (uri) => uri.split(":").pop(); // legacy user playlist and playlist URIs
   let undo;
+  const interrupted = new Map();
 
-  async function run(uri, operation) {
+  async function exclusive(uri, operation) {
     const key = id(uri);
-    if (busy.has(key)) return Spicetify.showNotification("DJ Mix: playlist already in use", true);
+    if (busy.has(key)) throw Error("playlist already in use");
     busy.add(key);
     try { return await operation(); }
+    finally { busy.delete(key); DJMixUI.clear(uri); }
+  }
+
+  async function run(uri, operation) {
+    try { return await exclusive(uri, operation); }
     catch (e) {
       console.error("[DJ Mix]", e);
       Spicetify.showNotification(`DJ Mix: ${e.message}`, true);
-    } finally { busy.delete(key); DJMixUI.clear(uri); }
+    }
   }
 
   // One response for both capabilities and custom order. Reject truncated or
@@ -1828,11 +5541,20 @@ const DJMixPlaylist = (() => {
         new Set(items.map((e) => e.uid)).size !== items.length) {
       throw Error("cannot verify all playlist entries");
     }
-    return { name: metadata.name, items: items.map((item) => ({ ...item })) };
+    return {
+      name: metadata.name,
+      isCollaborative: metadata.isCollaborative === true || metadata.isOwnedBySelf === false,
+      items: items.map((item) => ({ ...item })),
+    };
   }
 
   const entries = (items) => items.map(({ uid, uri }) => ({ uid, uri }));
   const same = (a, b) => a.length === b.length && a.every((e, i) => e.uid === b[i].uid && e.uri === b[i].uri);
+  const sameEntrySet = (a, b) => {
+    if (a.length !== b.length) return false;
+    const byUid = new Map(a.map((e) => [e.uid, e.uri]));
+    return b.every((e) => byUid.get(e.uid) === e.uri && byUid.delete(e.uid));
+  };
 
   // Some clients may keep selected rows in playlist order. Split the target
   // into runs already in that order, then stably sort by run number, one bit
@@ -1872,48 +5594,90 @@ const DJMixPlaylist = (() => {
     }
   }
 
-  async function verifyMove(uri, previous, next) {
-    // Only the exact pre-write state can be a delayed update. Never retry
-    // a write or proceed through an unknown intermediate order.
-    for (const delay of [0, 150, 350, 750, 1250]) {
+  // Retain references to verified orders only. A replica may lag several
+  // moves behind. Poll reads, never resend a write on an ambiguous result.
+  async function verifyMove(uri, history, next, shared) {
+    for (const delay of [shared ? 200 : 0, 200, 400, 800, 1600, 2400]) {
       if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
       const { items } = await read(uri);
       if (same(items, next)) return;
-      if (!same(items, previous)) throw Error("Unexpected playlist changes. Check Custom order.");
+      if (!history.some(order => same(items, order))) {
+        throw Error("Another order or different entries appeared. Check Custom order.");
+      }
     }
-    throw Error("Spotify still shows the previous order. Wait for sync and check Custom order.");
+    throw Error("Spotify is still showing an earlier order. Wait for sync.");
   }
 
-  async function applyConfirmed(uri, snapshot, target, restoring = false) {
+  async function applyConfirmed(uri, snapshot, target, restoring = false, prior = null) {
     const original = entries(snapshot.items), desired = entries(target);
-    const byUid = new Map(original.map((e) => [e.uid, e.uri]));
-    if (desired.length !== original.length || desired.some((e) => byUid.get(e.uid) !== e.uri || !byUid.delete(e.uid)))
-      throw Error("invalid playlist order");
-    if (!same(original, (await read(uri)).items)) throw Error("Playlist changed before mixing. No moves sent.");
+    if (!sameEntrySet(original, desired)) throw Error("invalid playlist order");
+    const preRead = await read(uri);
+    if (!same(original, preRead.items)) throw Error("Playlist changed before mixing. No moves sent.");
     if (same(original, desired)) {
       Spicetify.showNotification("DJ Mix: already in order");
       return true;
     }
 
+    const isCollaborative = !!(snapshot.isCollaborative || preRead.isCollaborative);
+    const history = [original];
     let expected = original;
+    let pending;
+    const key = id(uri);
+    interrupted.delete(key);
     let verified = 0;
     try {
       for (const { batch, position, next } of moves(original, desired)) {
         DJMixUI.progress(uri, "Updating playlist", `Verifying move ${verified + 1}`);
-        await Spicetify.Platform.PlaylistAPI.move(uri, batch, position);
-        await verifyMove(uri, expected, next);
+        if (verified && isCollaborative) await verifyMove(uri, history, expected, true);
+        pending = next;
+        // A transport timeout can occur after Spotify committed the move.
+        // Never replay it. Require the same exact readback as a normal response.
+        let timedOut = false;
+        try {
+          await Spicetify.Platform.PlaylistAPI.move(uri, batch, position);
+        } catch (error) {
+          if (error?.name !== "TimeoutError" && error?.code !== "ETIMEDOUT") throw error;
+          timedOut = true;
+        }
+        await verifyMove(uri, history, next, isCollaborative || timedOut);
+        if (timedOut) await verifyMove(uri, history, next, true);
         expected = next;
         verified++;
+        history.push(next);
       }
       if (!same(expected, desired)) throw Error("unexpected final order");
+
+      if (isCollaborative || verified > 1) {
+        DJMixUI.progress(uri, "Verifying settled order", "Checking sync…");
+        await verifyMove(uri, history, desired, true);
+      }
     } catch (e) {
-      throw Error(verified ? `Partial reorder after ${verified} verified moves. ${e.message}` :
-        `First move unconfirmed. ${e.message}`);
+      const known = [expected, pending].filter(Boolean);
+      interrupted.set(key, { original: prior?.original ?? original, desired, restoring, known });
+      if (interrupted.size > 5) interrupted.delete(interrupted.keys().next().value);
+      throw Error(`Paused after ${verified} verified move${verified === 1 ? "" : "s"}. ${e.message} Use DJ Mix → Resume if unchanged.`);
+    } finally {
+      DJMixUI.clear(uri);
     }
     if (restoring) {
       if (undo && id(undo.uri) === id(uri)) undo = undefined;
-    } else undo = { uri, original, desired };
+    } else undo = { uri, original: prior?.original ?? original, desired };
     return true;
+  }
+
+  const canResume = uri => interrupted.has(id(uri));
+  async function recover(uri, rollback = false) {
+    const key = id(uri), saved = interrupted.get(key);
+    const snapshot = await read(uri);
+    if (!saved || !saved.known.some(order => same(order, snapshot.items)))
+      throw Error("Order differs from the last move. Wait for sync or start a new mix after reviewing Custom order.");
+    const target = rollback ? saved.original : saved.desired;
+    if (!await DJMixUI.confirm(snapshot.name, rollback ? "Restore order before interruption" : "Resume interrupted reorder", target.length)) return;
+    await applyConfirmed(uri, snapshot, target, rollback || saved.restoring, saved);
+    interrupted.delete(key);
+    if (!rollback && !saved.restoring) undo = { uri, original: saved.original, desired: target };
+    if (saved.restoring && !rollback && undo && id(undo.uri) === key) undo = undefined;
+    Spicetify.showNotification("DJ Mix: order verified");
   }
 
   const canUndo = (uri) => !!undo && id(uri) === id(undo.uri);
@@ -1927,7 +5691,7 @@ const DJMixPlaylist = (() => {
       Spicetify.showNotification("DJ Mix: previous order restored");
   }
 
-  return { audioOptions, run, read, applyConfirmed, canUndo, restore };
+  return { audioOptions, exclusive, run, read, applyConfirmed, recover, canResume, canUndo, restore };
 })();
 
 // DJ Mix for Spicetify: "DJ Mix" in a playlist's context menu.
@@ -1958,7 +5722,7 @@ const DJMixPlaylist = (() => {
           if (!db.objectStoreNames.contains("features")) db.createObjectStore("features");
         };
         req.onsuccess = () => resolve(req.result);
-        req.onerror = () => resolve(null);
+        req.onerror = req.onblocked = () => resolve(null);
       } catch {
         resolve(null);
       }
@@ -1967,7 +5731,7 @@ const DJMixPlaylist = (() => {
   }
 
   async function cacheGet(ids) {
-    const found = {};
+    const found = Object.create(null);
     const missing = [];
     for (const id of ids) {
       if (memCache.has(id)) found[id] = memCache.get(id);
@@ -2008,7 +5772,7 @@ const DJMixPlaylist = (() => {
         const store = tx.objectStore("features");
         for (const k of keys) store.put(entries[k], k);
         tx.oncomplete = () => resolve();
-        tx.onerror = () => resolve();
+        tx.onerror = tx.onabort = () => resolve();
       } catch {
         resolve();
       }
@@ -2034,34 +5798,68 @@ const DJMixPlaylist = (() => {
   function parseRetryAfterMs(hdr) {
     if (!hdr) return 0;
     const sec = Number(hdr);
-    if (Number.isFinite(sec) && sec >= 0) return Math.min(30000, sec * 1000);
+    if (Number.isFinite(sec) && sec >= 0) return sec * 1000;
     const ts = Date.parse(hdr);
-    if (Number.isFinite(ts)) return Math.min(30000, Math.max(0, ts - Date.now()));
+    if (Number.isFinite(ts)) return Math.max(0, ts - Date.now());
     return 0;
   }
 
+  // Validate old cache entries as well as network responses. Some clients
+  // return HTTP 200 with an empty object or an error envelope.
+  function validatedAudio(data, id) {
+    if (!data || typeof data !== "object" || Array.isArray(data) || data.error ||
+        (data.id && data.id !== id) || (data.uri && data.uri !== "spotify:track:" + id)) return null;
+    const result = {};
+    for (const field of ["energy", "danceability", "valence", "acousticness", "instrumentalness", "speechiness", "liveness"]) {
+      const v = data[field];
+      if (Number.isFinite(v) && v >= 0 && v <= 1) result[field] = v;
+    }
+    if (Number.isFinite(data.tempo) && data.tempo > 0) result.tempo = data.tempo;
+    if (Number.isFinite(data.loudness)) result.loudness = data.loudness;
+    if (Number.isInteger(data.time_signature) && data.time_signature > 0) result.time_signature = data.time_signature;
+    if (Core.camelot(data.key, data.mode)) {
+      result.key = data.key;
+      result.mode = data.mode;
+    }
+    if (!Object.keys(result).length) return null;
+    if (Number.isFinite(data.duration_ms) && data.duration_ms > 0) result.duration_ms = data.duration_ms;
+    return result;
+  }
+
   // Full audio features per track from Spotify's internal endpoint with caching, concurrency cap, and 429 backoff.
+  let rateLimitUntil = 0;
   async function audioFeatures(ids, progress) {
     const uniqueIds = [...new Set((ids || []).filter(Boolean))];
-    let out = {};
-    try { out = await cacheGet(uniqueIds); } catch { out = {}; }
+    const out = Object.create(null);
+    try {
+      const cached = await cacheGet(uniqueIds);
+      for (const id of uniqueIds) {
+        const valid = validatedAudio(cached[id], id);
+        if (valid) out[id] = valid;
+      }
+    } catch { /* fetch without cache */ }
     const toFetch = uniqueIds.filter((id) => !out[id]);
     let done = uniqueIds.length - toFetch.length;
     progress?.(done, uniqueIds.length);
-    const fresh = {};
+    const fresh = Object.create(null);
     let failed = 0;
-    let rateLimitUntil = 0;
+    const unavailable = new Set();
 
-    const one = async (id) => {
+    const one = async (id, maxAttempts = 4) => {
       let forceRefresh = false;
-      for (let attempt = 0; attempt < 3; attempt++) {
-        const cool = rateLimitUntil - Date.now();
-        if (cool > 0) await new Promise((r) => setTimeout(r, cool));
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        while (rateLimitUntil > Date.now()) {
+          const cool = rateLimitUntil - Date.now();
+          if (cool > 30000) return false;
+          await new Promise(r => setTimeout(r, cool));
+        }
         try {
           const tok = await token(forceRefresh);
           forceRefresh = false;
+          if (rateLimitUntil > Date.now()) continue;
           const res = await fetch(`https://spclient.wg.spotify.com/audio-attributes/v1/audio-features/${id}`, {
             headers: { Authorization: `Bearer ${tok}` },
+            signal: globalThis.AbortSignal?.timeout?.(12000),
           });
           if (res.status === 401) {
             forceRefresh = true;
@@ -2069,38 +5867,61 @@ const DJMixPlaylist = (() => {
           }
           if (res.status === 429) {
             const retryMs = parseRetryAfterMs(res.headers?.get?.("Retry-After"));
-            const waitMs = Math.min(30000, Math.max(retryMs, 500 * Math.pow(2, attempt)));
+            const jitter = Math.floor(Math.random() * 250);
+            const waitMs = Math.max(retryMs, 600 * Math.pow(2, attempt) + jitter);
             rateLimitUntil = Math.max(rateLimitUntil, Date.now() + waitMs);
-            if (attempt < 2) await new Promise((r) => setTimeout(r, waitMs));
+            if (waitMs > 30000) return false;
             continue;
           }
           if (res.ok) {
-            const data = await res.json();
-            if (data && typeof data === "object" && !Array.isArray(data)) {
+            const data = validatedAudio(await res.json(), id);
+            if (data) {
               out[id] = data;
               fresh[id] = data;
-              return;
+              return true;
             }
+            unavailable.add(id);
+            return false;
           }
-          if (res.status === 404) break; // track has no audio features; don't retry
+          if (res.status >= 400 && res.status < 500 && res.status !== 408) {
+            unavailable.add(id);
+            return false;
+          }
         } catch {
           /* network hiccup: retry */
         }
-        if (attempt < 2) await new Promise((r) => setTimeout(r, 400 * Math.pow(2, attempt)));
+        if (attempt < maxAttempts - 1) {
+          await new Promise((r) => setTimeout(r, 400 * Math.pow(2, attempt) + Math.floor(Math.random() * 150)));
+        }
       }
-      failed++;
+      return false;
     };
 
-    // 5-worker concurrent queue avoids head-of-line blocking while respecting spclient 429 limits
+    // 4-worker concurrent queue avoids 429 bursts while keeping spclient fast
+    const failedIds = [];
     let nextIdx = 0;
-    const workers = Array.from({ length: Math.min(5, toFetch.length) }, async () => {
+    const workers = Array.from({ length: Math.min(4, toFetch.length) }, async () => {
       while (nextIdx < toFetch.length) {
         const id = toFetch[nextIdx++];
-        await one(id);
+        if (!await one(id, 4)) {
+          if (unavailable.has(id)) failed++;
+          else failedIds.push(id);
+        }
         progress?.(++done, uniqueIds.length);
       }
     });
     await Promise.all(workers);
+
+    // Retry only transient failures, never empty responses or permanent client errors.
+    if (failedIds.length > 0 && failedIds.length <= 25) {
+      await new Promise((r) => setTimeout(r, 1500));
+      for (const id of failedIds) {
+        if (!await one(id, 2)) failed++;
+      }
+    } else {
+      failed += failedIds.length;
+    }
+
     if (Object.keys(fresh).length) {
       try { await cachePut(fresh); } catch { /* ignore storage quota errors */ }
     }
@@ -2117,19 +5938,22 @@ const DJMixPlaylist = (() => {
   }
 
   function parseMixable(it) {
-    const m = it.mixability;
-    if (m == null) return true;
+    const m = it.mixability ?? it.playlistAudioAttributes?.mixability ?? it.audioAttributes?.mixability;
+    if (m == null) return null;
     if (typeof m === "boolean") return m;
     if (typeof m === "object") {
       if (typeof m.isMixable === "boolean") return m.isMixable;
       if (typeof m.mixable === "boolean") return m.mixable;
     }
-    return true;
+    return null;
   }
 
   function parseVocalActivity(it) {
     if (!it || typeof it !== "object") return null;
-    const v = it.vocalActivity ?? it.vocal_activity;
+    const src = it.vocalActivity != null || it.vocal_activity != null
+      ? it
+      : (it.playlistAudioAttributes || it.audioAttributes || it);
+    const v = src.vocalActivity ?? src.vocal_activity;
     if (v == null) return null;
     const finite = (x) => (typeof x === "number" && Number.isFinite(x) ? x : null);
     if (typeof v === "number") return finite(v);
@@ -2140,7 +5964,7 @@ const DJMixPlaylist = (() => {
   }
 
   function parseCuepoints(it, durationMs = null) {
-    const c = it?.cuepoints || it?.cuePoints;
+    const c = it?.cuepoints || it?.cuePoints || it?.playlistAudioAttributes?.cuepoints || it?.audioAttributes?.cuepoints;
     if (!c || typeof c !== "object") return { cueFadeIn: null, cueFadeOut: null };
     const rawIn = c.best_fade_in ?? c.bestFadeIn ?? c.fadeIn ?? c.fade_in;
     const rawOut = c.best_fade_out ?? c.bestFadeOut ?? c.fadeOut ?? c.fade_out;
@@ -2165,6 +5989,17 @@ const DJMixPlaylist = (() => {
     return { cueFadeIn, cueFadeOut };
   }
 
+  function parseBpmV2(it) {
+    const raw = it.bpm ?? it.playlistAudioAttributes?.bpm ?? it.audioAttributes?.bpm;
+    return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : null;
+  }
+
+  function parseCamelotV2(it) {
+    return Core.parseCamelot(
+      it.key?.camelotKey ?? it.playlistAudioAttributes?.key?.camelotKey ?? it.audioAttributes?.key?.camelotKey ?? it.camelotKey
+    );
+  }
+
   async function loadTracks(uri, progress) {
     let contents;
     try {
@@ -2181,14 +6016,45 @@ const DJMixPlaylist = (() => {
     const ids = [...new Set(items.map((it) => it.uri.split(":")[2]))];
     const { features: f, failed, total } = await audioFeatures(ids, progress);
     if (total >= 5 && failed / total > 0.3) {
-      say(`warning: audio features unavailable for ${failed}/${total} tracks (sequencing with BPM/key only)`);
+      say(`warning: audio features unavailable for ${failed}/${total} tracks (using available metadata)`);
     }
-    return items.map((it) => {
-      const a = f[it.uri.split(":")[2]] || {};
-      const camV2 = Core.parseCamelot(it.key?.camelotKey);
+    const v2Keys = ids.map((id) => "v2:" + id);
+    let v2Cached = {};
+    try { v2Cached = await cacheGet(v2Keys); } catch { v2Cached = {}; }
+    const v2Fresh = {};
+
+    const described = items.map((it) => {
+      const tid = it.uri.split(":")[2];
+      const a = f[tid] || {};
+      const prevV2 = v2Cached["v2:" + tid] || {};
+      const rawDurationMs = it.duration?.milliseconds ?? a.duration_ms ?? null;
+      const durationMs = rawDurationMs ?? prevV2.durationMs ?? null;
+      const rawYear = parseYear(it);
+      const rawCamV2 = parseCamelotV2(it);
+      const rawBpmV2 = parseBpmV2(it);
+      const rawCues = parseCuepoints(it, durationMs);
+      const rawVocal = parseVocalActivity(it);
+      const rawMixable = parseMixable(it);
+
+      if (rawCamV2 || rawBpmV2 != null || rawCues.cueFadeIn != null || rawCues.cueFadeOut != null ||
+          rawVocal != null || rawMixable != null || rawYear != null || rawDurationMs != null) {
+        const merged = {
+          camelotKey: rawCamV2 ? Core.camStr(rawCamV2) : prevV2.camelotKey ?? null,
+          bpm: rawBpmV2 ?? prevV2.bpm ?? null,
+          cueFadeIn: rawCues.cueFadeIn ?? prevV2.cueFadeIn ?? null,
+          cueFadeOut: rawCues.cueFadeOut ?? prevV2.cueFadeOut ?? null,
+          vocalActivity: rawVocal ?? prevV2.vocalActivity ?? null,
+          mixable: rawMixable ?? prevV2.mixable ?? null,
+          year: rawYear ?? prevV2.year ?? null,
+          durationMs: rawDurationMs ?? prevV2.durationMs ?? null,
+        };
+        v2Fresh["v2:" + tid] = merged;
+        v2Cached["v2:" + tid] = merged;
+      }
+
+      const effV2 = v2Cached["v2:" + tid] || {};
+      const camV2 = rawCamV2 || Core.parseCamelot(effV2.camelotKey);
       const camV1 = camV2 ? null : Core.camelot(a.key, a.mode);
-      const durationMs = it.duration?.milliseconds ?? a.duration_ms ?? null;
-      const { cueFadeIn, cueFadeOut } = parseCuepoints(it, durationMs);
       return {
         uri: it.uri,
         uid: it.uid,
@@ -2197,10 +6063,10 @@ const DJMixPlaylist = (() => {
         artistIds: (it.artists || []).map((x) => x.uri || x.id || x.name).filter(Boolean),
         album: it.album?.uri || it.album?.name || "",
         durationMs,
-        year: parseYear(it),
+        year: rawYear ?? effV2.year ?? null,
         cam: camV2 || camV1,
         keySource: camV2 ? "v2" : camV1 ? "v1" : null,
-        bpm: it.bpm || a.tempo || null,
+        bpm: rawBpmV2 ?? effV2.bpm ?? a.tempo ?? null,
         energy: a.energy ?? null,
         danceability: a.danceability ?? null,
         valence: a.valence ?? null,
@@ -2210,26 +6076,59 @@ const DJMixPlaylist = (() => {
         loudness: a.loudness ?? null,
         liveness: a.liveness ?? null,
         timeSignature: a.time_signature ?? null,
-        mixable: parseMixable(it),
-        vocalActivity: parseVocalActivity(it),
-        cueFadeIn,
-        cueFadeOut,
+        mixable: rawMixable ?? effV2.mixable ?? null,
+        vocalActivity: rawVocal ?? effV2.vocalActivity ?? null,
+        cueFadeIn: rawCues.cueFadeIn ?? effV2.cueFadeIn ?? null,
+        cueFadeOut: rawCues.cueFadeOut ?? effV2.cueFadeOut ?? null,
       };
     });
+    if (Object.keys(v2Fresh).length) {
+      try { await cachePut(v2Fresh); } catch { /* ignore storage quota errors */ }
+    }
+    return described;
   }
 
-  async function createPlaylist(source, name, uris) {
+  function matchesCopy(items, uris) {
+    return items.length === uris.length && items.every((item, i) => item.uri === uris[i]);
+  }
+
+  async function createPlaylist(sources, name, uris) {
+    if (!uris.length) throw Error("No tracks to copy");
     const uri = await Platform.RootlistAPI.createPlaylist(name, { before: "start" });
-    if (!uri || !URI.isPlaylistV1OrV2(uri) || uri.split(":").pop() === source.split(":").pop())
+    if (!uri || !URI.isPlaylistV1OrV2(uri) || sources.some(source => source.split(":").pop() === uri.split(":").pop()))
       throw Error("could not verify the new playlist");
     await new Promise((r) => setTimeout(r, 800));
     try {
-      for (let i = 0; i < uris.length; i += 500) await Platform.PlaylistAPI.add(uri, uris.slice(i, i + 500), { after: "end" });
+      for (let i = 0; i < uris.length; i += 100) {
+        await Platform.PlaylistAPI.add(uri, uris.slice(i, i + 100), { after: "end" });
+        if (i + 100 < uris.length) await new Promise((r) => setTimeout(r, 200));
+      }
     } catch (e) {
       throw Error(`copy created but may be incomplete. ${e.message}`);
     }
-    return uri;
+    for (const delay of [250, 500, 900, 1400, 2000]) {
+      await new Promise(resolve => setTimeout(resolve, delay));
+      try {
+        if (matchesCopy((await playlists.read(uri)).items, uris)) return uri;
+      } catch (error) { log("Waiting for copy", error.message); }
+    }
+    throw Error("Copy created, but Spotify did not confirm every track in order. Check Custom order.");
   }
+
+  function validateOrder(tracks, order) {
+    if (!Array.isArray(order) || order.length !== tracks.length || new Set(order).size !== tracks.length ||
+        order.some((i) => !Number.isInteger(i) || i < 0 || i >= tracks.length))
+      throw Error("could not order every track");
+  }
+
+  const mixSnapshots = new Map();
+  const trackDigest = (t) => ({
+    uri: t.uri, bpm: t.bpm, cam: Core.camStr(t.cam), ks: t.keySource,
+    e: t.energy, d: t.danceability, v: t.valence, ac: t.acousticness,
+    in: t.instrumentalness, sp: t.speechiness, ld: t.loudness,
+    yr: t.year, dur: t.durationMs, cIn: t.cueFadeIn, cOut: t.cueFadeOut,
+    voc: t.vocalActivity, mix: t.mixable,
+  });
 
   async function mix(uri, existing, opts = {}) {
     DJMixUI.progress(uri, "Reading playlist", "Checking tracks…");
@@ -2240,18 +6139,43 @@ const DJMixPlaylist = (() => {
     if (tracks.length < 3) return say("this playlist needs at least 3 tracks", true);
 
     const dna = Core.analyzePlaylist ? Core.analyzePlaylist(tracks) : null;
+    const defaultGroupByVibe = typeof opts.groupByVibe === "boolean"
+      ? opts.groupByVibe
+      : !!(dna && (dna.effectiveVibes >= 2.0 || dna.mixProfile === "open_format"));
     const before = Core.check(tracks, tracks.map((_, i) => i), { dna });
-    async function calculate(preset) {
-      const order = await Core.order(tracks, { ...opts, preset, dna });
-      if (!Array.isArray(order) || order.length !== tracks.length || new Set(order).size !== tracks.length ||
-          order.some((i) => !Number.isInteger(i) || i < 0 || i >= tracks.length))
-        throw Error("could not order every track");
+
+    // Diagnostic check: if this playlist was just created/mixed by DJ Mix, verify Before === previous After
+    const prevSnap = mixSnapshots.get(uri.split(":").pop());
+    if (prevSnap && prevSnap.fluidityScore !== before.fluidityScore) {
+      const orderDiffIdx = tracks.findIndex((t, i) => t.uri !== prevSnap.digests[i]?.uri);
+      const fieldDiffs = [];
+      if (orderDiffIdx === -1 && tracks.length === prevSnap.digests.length) {
+        for (let i = 0; i < tracks.length && fieldDiffs.length < 5; i++) {
+          const cur = trackDigest(tracks[i]), prev = prevSnap.digests[i];
+          const changed = Object.keys(cur).filter((k) => cur[k] !== prev[k]);
+          if (changed.length) fieldDiffs.push({ i, uri: cur.uri, changed, prev, cur });
+        }
+      }
+      log("fluidity diff diagnostic", {
+        expected: prevSnap.fluidityScore,
+        actual: before.fluidityScore,
+        prevProfile: prevSnap.profile,
+        curProfile: dna?.mixProfile,
+        lenDiff: [prevSnap.digests.length, tracks.length],
+        orderDiffIdx,
+        fieldDiffs,
+      });
+    }
+
+    async function calculate(preset, groupByVibe = defaultGroupByVibe) {
+      const order = await Core.order(tracks, { ...opts, preset, groupByVibe, dna });
+      validateOrder(tracks, order);
       const cues = Core.analyzeTransitions ? Core.analyzeTransitions(tracks, order) : [];
-      return { preset, order, report: Core.check(tracks, order, { dna }), opening: order.slice(0, 3).map((i) => tracks[i]), cues };
+      return { preset, groupByVibe, order, before: preset === "auto" ? before : Core.check(tracks, tracks.map((_, i) => i), { dna, preset }), report: Core.check(tracks, order, { dna, preset }), opening: order.slice(0, 3).map((i) => tracks[i]), cues };
     }
 
     DJMixUI.progress(uri, "Finding the best order", `${meta.name} · ${tracks.length} tracks`);
-    const first = await calculate(Core.ARC_PRESETS.includes(opts.preset) ? opts.preset : "auto");
+    const first = await calculate(Core.ARC_PRESETS.includes(opts.preset) ? opts.preset : "auto", defaultGroupByVibe);
     DJMixUI.clear(uri);
     const review = await DJMixUI.confirm(meta.name, existing ? "Mix existing playlist" : "Create mixed copy",
       tracks.length, { first, before, calculate, existing, dna });
@@ -2262,30 +6186,194 @@ const DJMixPlaylist = (() => {
       let next = 0;
       const target = meta.items.map((item) => supported(item) ? tracks[order[next++]] : item);
       if (!await playlists.applyConfirmed(uri, meta, target)) return;
+      mixSnapshots.set(uri.split(":").pop(), {
+        fluidityScore: report.fluidityScore,
+        profile: dna?.mixProfile,
+        digests: order.map((i) => trackDigest(tracks[i])),
+      });
     } else {
       DJMixUI.progress(uri, "Creating mixed copy", meta.name);
-      newUri = await createPlaylist(uri, `DJ Mix — ${meta.name}`, order.map((i) => tracks[i].uri));
+      newUri = await createPlaylist([uri], `DJ Mix — ${meta.name}`, order.map((i) => tracks[i].uri));
+      mixSnapshots.set(newUri.split(":").pop(), {
+        fluidityScore: report.fluidityScore,
+        profile: dna?.mixProfile,
+        digests: order.map((i) => trackDigest(tracks[i])),
+      });
       Platform.History.push(URI.fromString(newUri).toURLPath(true));
     }
     window.DJMix.lastPlan = cues;
     window.DJMix.lastDNA = dna;
-    log("done", { tracks: tracks.length, preset, profile: dna?.mixProfile, autoPreset: dna?.recommendedPreset, ...report, manualCues: (cues || []).filter((c) => c.manual).length });
-    say(`${existing ? "Playlist order verified" : "Mixed copy created"} · ${tracks.length} tracks · fluidity ${report.fluidityScore}/100`);
+    log("done", {
+      tracks: tracks.length,
+      preset,
+      profile: dna?.mixProfile,
+      autoPreset: dna?.recommendedPreset,
+      beforeFluidity: before.fluidityScore,
+      afterFluidity: report.fluidityScore,
+      v2Keys: tracks.filter((t) => t.keySource === "v2").length,
+      bpmCount: tracks.filter((t) => t.bpm != null).length,
+      cueCount: tracks.filter((t) => t.cueFadeIn != null || t.cueFadeOut != null).length,
+      ...report,
+      manualCues: (cues || []).filter((c) => c.manual).length,
+    });
+    say(`${existing ? "Playlist order verified" : "Mixed copy created"} · ${tracks.length} tracks · ${report.fluidityScore == null ? "limited data" : "fluidity " + report.fluidityScore + "/100"}`);
     return { newUri, order, tracks, preset, cues, dna, ...report };
   }
 
   const start = (uri, existing = false, opts = {}) => playlists.run(uri, () => mix(uri, existing, opts));
 
+  // --- Multi-Round Seed Crawler Integration ---
+  const TRAY_KEY = "dj-mix-seed-tray";
+  function loadTray() {
+    try { return JSON.parse(sessionStorage.getItem(TRAY_KEY) || "[]"); } catch { return []; }
+  }
+  function saveTray(list) {
+    try { sessionStorage.setItem(TRAY_KEY, JSON.stringify(list)); } catch { /* ignore */ }
+  }
+
+  function seedTypeFromUri(uri) {
+    if (URI.isTrack(uri)) return "track";
+    if (URI.isArtist(uri)) return "artist";
+    if (URI.isPlaylistV1OrV2(uri)) return "playlist";
+    return null;
+  }
+
+  const buildCrawlerAdapter = () => DJMixCrawlerAdapter.create({ Spicetify, Core, Crawler: DJMixCrawler, audioFeatures, getToken: token, log });
+
+  async function resolveSeedLabel(uri, type) {
+    const adapter = buildCrawlerAdapter();
+    try {
+      if (type === "track") {
+        const tr = await adapter.getTrack(uri);
+        if (tr?.title) return `${tr.title}${tr.artists?.[0] ? ` — ${tr.artists[0]}` : ""}`;
+      } else if (type === "artist") {
+        const ag = await adapter.getArtistGraph(uri);
+        if (ag?.name) return ag.name;
+      } else if (type === "playlist") {
+        const meta = await Platform.PlaylistAPI.getMetadata(uri);
+        if (meta?.name) return meta.name;
+      }
+    } catch { /* fallback to ID */ }
+    return uri.split(":").pop();
+  }
+
+  async function addToTray(uris) {
+    const tray = loadTray();
+    let added = 0;
+    for (const uri of uris) {
+      const type = seedTypeFromUri(uri);
+      if (!type || tray.some((s) => s.uri === uri)) continue;
+      const name = await resolveSeedLabel(uri, type);
+      tray.push({ type, uri, name });
+      added++;
+    }
+    saveTray(tray);
+    say(added ? `Added ${added} seed${added === 1 ? "" : "s"} to Crawler tray (${tray.length} total)` : `Already in Crawler tray (${tray.length} seeds)`);
+  }
+
+  async function openCrawler(extraUris = []) {
+    const tray = loadTray();
+    const merged = [...tray];
+    for (const uri of extraUris) {
+      const type = seedTypeFromUri(uri);
+      if (type && !merged.some((s) => s.uri === uri)) {
+        merged.unshift({ type, uri, name: await resolveSeedLabel(uri, type) });
+      }
+    }
+    const cfg = await DJMixUI.crawlerModal(merged, { onClearSeeds: () => saveTray([]) });
+    if (!cfg) return;
+
+    const jobKey = "crawler:" + Date.now();
+    const adapter = buildCrawlerAdapter();
+    try {
+      log("crawl start", { seeds: cfg.seeds, rounds: cfg.rounds, targetSize: cfg.targetSize, mode: cfg.mode, includeSeeds: cfg.includeSeeds });
+      const result = await DJMixCrawler.crawl(cfg.seeds, adapter, {
+        rounds: cfg.rounds,
+        targetSize: cfg.targetSize,
+        mode: cfg.mode,
+        includeSeeds: cfg.includeSeeds,
+        onProgress: (p) => DJMixUI.progress(jobKey, `Seed Crawler · Round ${p.round}/${p.totalRounds}`, `${p.phase} (${p.candidates} tracks · ${p.artistsExpanded ?? 0} artists)`),
+      });
+      if (!result.tracks.length) {
+        log("crawl empty", { stats: result.stats, diag: adapter.getDiagnostics?.() });
+        throw Error(cfg.mode === "tight" ? "No verified matches in Tight. Try Balanced or different seeds." : "No tracks found from those seeds");
+      }
+
+      if (!result.stats.discoveries) throw Error("No new matches. Try Balanced or change your seeds.");
+      if (result.tracks.length < cfg.targetSize) {
+        DJMixUI.clear(jobKey);
+        if (!await DJMixUI.confirm(cfg.name, `Create ${result.tracks.length} of ${cfg.targetSize} requested tracks`, result.tracks.length)) return;
+      }
+      let finalTracks = result.tracks;
+      let fluidityMsg = "";
+
+      DJMixUI.progress(jobKey, "Creating playlist", cfg.name);
+      const requested = finalTracks.map(t => t.uri);
+      const sources = cfg.seeds.filter(s => s.type === "playlist" && s.uri).map(s => s.uri);
+      const newUri = await createPlaylist(sources, cfg.name, requested);
+
+      if (cfg.autoMix && finalTracks.length >= 3) {
+        DJMixUI.progress(jobKey, "Mixing crawled playlist", `Loading Spotify v2 audio data & ordering ${finalTracks.length} tracks…`);
+        await new Promise((r) => setTimeout(r, 900));
+        try {
+          await playlists.exclusive(newUri, async () => {
+            const meta = await playlists.read(newUri, true);
+            if (!matchesCopy(meta.items, requested) || !meta.items.every(supported)) throw Error("Playlist changed or contains unsupported tracks");
+            const v2Tracks = await describe(meta.items);
+            if (!matchesCopy(v2Tracks, requested)) throw Error("Incomplete audio metadata read");
+            const dna = Core.analyzePlaylist(v2Tracks);
+            const groupByVibe = !!(dna && (dna.effectiveVibes >= 2.0 || dna.mixProfile === "open_format"));
+            const order = await Core.order(v2Tracks, { preset: "auto", groupByVibe, dna });
+            validateOrder(v2Tracks, order);
+            const rep = Core.check(v2Tracks, order, { dna });
+            const target = order.map(i => v2Tracks[i]);
+            DJMixUI.clear(jobKey);
+            if (await playlists.applyConfirmed(newUri, meta, target)) {
+              finalTracks = order.map((i) => v2Tracks[i]);
+              fluidityMsg = rep.fluidityScore == null ? " · limited data" : ` · fluidity ${rep.fluidityScore}/100`;
+              mixSnapshots.set(newUri.split(":").pop(), {
+                fluidityScore: rep.fluidityScore,
+                profile: dna?.mixProfile,
+                digests: order.map((i) => trackDigest(v2Tracks[i])),
+              });
+            }
+          });
+        } catch (mixErr) {
+          throw Error(`Playlist created. Auto Mix not verified. ${mixErr.message}`);
+        }
+      }
+
+      Platform.History.push(URI.fromString(newUri).toURLPath(true));
+      DJMixUI.clear(jobKey);
+      const diagnostics = adapter.getDiagnostics();
+      const credits = diagnostics.creditsRequested ? ` · Credits ${diagnostics.creditsFound}/${diagnostics.creditsRequested}` : "";
+      const audio = Math.round(result.stats.audioCoverage * 100);
+      say(`Created "${cfg.name}" · ${finalTracks.length} tracks · Audio coverage ${audio}%${credits}${fluidityMsg}`);
+      log("crawl done", result.stats, adapter.getDiagnostics?.());
+      return { newUri, ...result, tracks: finalTracks };
+    } catch (e) {
+      DJMixUI.clear(jobKey);
+      log("crawl error", e?.message || e, adapter.getDiagnostics?.());
+      say(e.message || "crawler failed", true);
+    }
+  }
+
   Spicetify.SVGIcons["dj-mix"] =
     '<circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="8" cy="8" r="2" fill="currentColor"/><path d="M8 1.5v3M14.5 8h-3M8 14.5v-3M1.5 8h3" stroke="currentColor" stroke-width="1.3"/>';
   const { Item, SubMenu } = Spicetify.ContextMenu;
   new SubMenu("DJ Mix", [
-    new Item("Mix existing playlist", ([uri]) => start(uri, true)),
-    new Item("Create mixed copy", ([uri]) => start(uri)),
+    new Item("Mix existing playlist", ([uri]) => start(uri, true), ([uri]) => URI.isPlaylistV1OrV2(uri)),
+    new Item("Create mixed copy", ([uri]) => start(uri), ([uri]) => URI.isPlaylistV1OrV2(uri)),
     new Item("Undo last reorder", ([uri]) => playlists.run(uri, () => playlists.restore(uri)),
-      ([uri]) => playlists.canUndo(uri)),
-  ], (uris) => uris.length === 1 && URI.isPlaylistV1OrV2(uris[0]), false, "dj-mix").register();
-  window.DJMix = { run: start, loadTracks, core: Core, presets: Core.ARC_PRESETS };
+      ([uri]) => URI.isPlaylistV1OrV2(uri) && playlists.canUndo(uri)),
+    new Item("Crawl playlist from this", (uris) => openCrawler(uris)),
+    new Item("Add to Seed Crawler tray", (uris) => addToTray(uris)),
+    new Item("Open Seed Crawler tray", () => openCrawler([]), () => loadTray().length > 0),
+    ...["Resume if unchanged", "Restore interrupted order"].map((label, i) =>
+      new Item(label, ([uri]) => playlists.run(uri, () => playlists.recover(uri, i === 1)),
+        ([uri]) => URI.isPlaylistV1OrV2(uri) && playlists.canResume(uri))),
+  ], (uris) => uris.length >= 1 && uris.every((u) => !!seedTypeFromUri(u)), false, "dj-mix").register();
+  window.DJMix = { run: start, crawl: openCrawler, loadTracks, core: Core, crawler: DJMixCrawler, presets: Core.ARC_PRESETS };
   log("loaded");
 })();
 

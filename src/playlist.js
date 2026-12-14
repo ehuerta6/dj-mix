@@ -5,16 +5,22 @@ const DJMixPlaylist = (() => {
   const busy = new Set();
   const id = (uri) => uri.split(":").pop(); // legacy user playlist and playlist URIs
   let undo;
+  const interrupted = new Map();
 
-  async function run(uri, operation) {
+  async function exclusive(uri, operation) {
     const key = id(uri);
-    if (busy.has(key)) return Spicetify.showNotification("DJ Mix: playlist already in use", true);
+    if (busy.has(key)) throw Error("playlist already in use");
     busy.add(key);
     try { return await operation(); }
+    finally { busy.delete(key); DJMixUI.clear(uri); }
+  }
+
+  async function run(uri, operation) {
+    try { return await exclusive(uri, operation); }
     catch (e) {
       console.error("[DJ Mix]", e);
       Spicetify.showNotification(`DJ Mix: ${e.message}`, true);
-    } finally { busy.delete(key); DJMixUI.clear(uri); }
+    }
   }
 
   // One response for both capabilities and custom order. Reject truncated or
@@ -43,11 +49,20 @@ const DJMixPlaylist = (() => {
         new Set(items.map((e) => e.uid)).size !== items.length) {
       throw Error("cannot verify all playlist entries");
     }
-    return { name: metadata.name, items: items.map((item) => ({ ...item })) };
+    return {
+      name: metadata.name,
+      isCollaborative: metadata.isCollaborative === true || metadata.isOwnedBySelf === false,
+      items: items.map((item) => ({ ...item })),
+    };
   }
 
   const entries = (items) => items.map(({ uid, uri }) => ({ uid, uri }));
   const same = (a, b) => a.length === b.length && a.every((e, i) => e.uid === b[i].uid && e.uri === b[i].uri);
+  const sameEntrySet = (a, b) => {
+    if (a.length !== b.length) return false;
+    const byUid = new Map(a.map((e) => [e.uid, e.uri]));
+    return b.every((e) => byUid.get(e.uid) === e.uri && byUid.delete(e.uid));
+  };
 
   // Some clients may keep selected rows in playlist order. Split the target
   // into runs already in that order, then stably sort by run number, one bit
@@ -87,48 +102,90 @@ const DJMixPlaylist = (() => {
     }
   }
 
-  async function verifyMove(uri, previous, next) {
-    // Only the exact pre-write state can be a delayed update. Never retry
-    // a write or proceed through an unknown intermediate order.
-    for (const delay of [0, 150, 350, 750, 1250]) {
+  // Retain references to verified orders only. A replica may lag several
+  // moves behind. Poll reads, never resend a write on an ambiguous result.
+  async function verifyMove(uri, history, next, shared) {
+    for (const delay of [shared ? 200 : 0, 200, 400, 800, 1600, 2400]) {
       if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
       const { items } = await read(uri);
       if (same(items, next)) return;
-      if (!same(items, previous)) throw Error("Unexpected playlist changes. Check Custom order.");
+      if (!history.some(order => same(items, order))) {
+        throw Error("Another order or different entries appeared. Check Custom order.");
+      }
     }
-    throw Error("Spotify still shows the previous order. Wait for sync and check Custom order.");
+    throw Error("Spotify is still showing an earlier order. Wait for sync.");
   }
 
-  async function applyConfirmed(uri, snapshot, target, restoring = false) {
+  async function applyConfirmed(uri, snapshot, target, restoring = false, prior = null) {
     const original = entries(snapshot.items), desired = entries(target);
-    const byUid = new Map(original.map((e) => [e.uid, e.uri]));
-    if (desired.length !== original.length || desired.some((e) => byUid.get(e.uid) !== e.uri || !byUid.delete(e.uid)))
-      throw Error("invalid playlist order");
-    if (!same(original, (await read(uri)).items)) throw Error("Playlist changed before mixing. No moves sent.");
+    if (!sameEntrySet(original, desired)) throw Error("invalid playlist order");
+    const preRead = await read(uri);
+    if (!same(original, preRead.items)) throw Error("Playlist changed before mixing. No moves sent.");
     if (same(original, desired)) {
       Spicetify.showNotification("DJ Mix: already in order");
       return true;
     }
 
+    const isCollaborative = !!(snapshot.isCollaborative || preRead.isCollaborative);
+    const history = [original];
     let expected = original;
+    let pending;
+    const key = id(uri);
+    interrupted.delete(key);
     let verified = 0;
     try {
       for (const { batch, position, next } of moves(original, desired)) {
         DJMixUI.progress(uri, "Updating playlist", `Verifying move ${verified + 1}`);
-        await Spicetify.Platform.PlaylistAPI.move(uri, batch, position);
-        await verifyMove(uri, expected, next);
+        if (verified && isCollaborative) await verifyMove(uri, history, expected, true);
+        pending = next;
+        // A transport timeout can occur after Spotify committed the move.
+        // Never replay it. Require the same exact readback as a normal response.
+        let timedOut = false;
+        try {
+          await Spicetify.Platform.PlaylistAPI.move(uri, batch, position);
+        } catch (error) {
+          if (error?.name !== "TimeoutError" && error?.code !== "ETIMEDOUT") throw error;
+          timedOut = true;
+        }
+        await verifyMove(uri, history, next, isCollaborative || timedOut);
+        if (timedOut) await verifyMove(uri, history, next, true);
         expected = next;
         verified++;
+        history.push(next);
       }
       if (!same(expected, desired)) throw Error("unexpected final order");
+
+      if (isCollaborative || verified > 1) {
+        DJMixUI.progress(uri, "Verifying settled order", "Checking sync…");
+        await verifyMove(uri, history, desired, true);
+      }
     } catch (e) {
-      throw Error(verified ? `Partial reorder after ${verified} verified moves. ${e.message}` :
-        `First move unconfirmed. ${e.message}`);
+      const known = [expected, pending].filter(Boolean);
+      interrupted.set(key, { original: prior?.original ?? original, desired, restoring, known });
+      if (interrupted.size > 5) interrupted.delete(interrupted.keys().next().value);
+      throw Error(`Paused after ${verified} verified move${verified === 1 ? "" : "s"}. ${e.message} Use DJ Mix → Resume if unchanged.`);
+    } finally {
+      DJMixUI.clear(uri);
     }
     if (restoring) {
       if (undo && id(undo.uri) === id(uri)) undo = undefined;
-    } else undo = { uri, original, desired };
+    } else undo = { uri, original: prior?.original ?? original, desired };
     return true;
+  }
+
+  const canResume = uri => interrupted.has(id(uri));
+  async function recover(uri, rollback = false) {
+    const key = id(uri), saved = interrupted.get(key);
+    const snapshot = await read(uri);
+    if (!saved || !saved.known.some(order => same(order, snapshot.items)))
+      throw Error("Order differs from the last move. Wait for sync or start a new mix after reviewing Custom order.");
+    const target = rollback ? saved.original : saved.desired;
+    if (!await DJMixUI.confirm(snapshot.name, rollback ? "Restore order before interruption" : "Resume interrupted reorder", target.length)) return;
+    await applyConfirmed(uri, snapshot, target, rollback || saved.restoring, saved);
+    interrupted.delete(key);
+    if (!rollback && !saved.restoring) undo = { uri, original: saved.original, desired: target };
+    if (saved.restoring && !rollback && undo && id(undo.uri) === key) undo = undefined;
+    Spicetify.showNotification("DJ Mix: order verified");
   }
 
   const canUndo = (uri) => !!undo && id(uri) === id(undo.uri);
@@ -142,5 +199,5 @@ const DJMixPlaylist = (() => {
       Spicetify.showNotification("DJ Mix: previous order restored");
   }
 
-  return { audioOptions, run, read, applyConfirmed, canUndo, restore };
+  return { audioOptions, exclusive, run, read, applyConfirmed, recover, canResume, canUndo, restore };
 })();

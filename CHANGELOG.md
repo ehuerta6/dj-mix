@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Verify timed-out moves by reading back the expected entries without replaying the move.
+- Restore low pitch costs for exact compatible double-time matches. Keep unknown mixability unset.
+- Spread discovery across long seed playlists, request v2 playlist attributes with fallback, exclude unresolved seed URIs and protect every source playlist when creating results.
+- Add [held-out playlist benchmarks](docs/audit-2026-12-13/follow-up.md) and compare incremental optimizer costs with full recomputation.
+
+- Pause on unknown playlist edits. Retry reads of previously verified orders and allow guarded resume or restoration during the same session.
+- Check every copied URI and duplicate before reporting success or running Auto Mix. Report post-creation errors separately.
+- Use global energy targets for explicit arcs, rank equal energies together, and withhold beatmatching advice without measured tempo.
+- Tight now enforces comparable audio and diversity limits. Seed exclusion covers whole playlists. Repeated sightings of one recording no longer strengthen artist relationships.
+- Handle grouped credits, availability flags and rate limits. Show audio and credit coverage and ask before creating short results.
+
 - **Fluid Transition Engine v3 (`src/core.js`, `src/playlist.js`, `src/extension.js`)**:
   - Added Spotify `CUEPOINTS` (`28`) alongside `VOCAL_ACTIVITY` (`218`), `MIXABILITY` (`219`), and `AUDIO_ATTRIBUTES_V2` (`222`), plus `durationMs` and `Extended Mix` / `Club Mix` vs `Radio Edit` structural runway priors (`runwayPrior`) to model actual `Outro → Intro` overlap room.
   - Added key-agnostic boundary `vocalClashCost` (two singers clash even in the same key), `densityMudCost` (penalizes brickwalled wall-of-sound overlaps while relieving dense→stripped handoffs), and `grooveFamily`/`gridStability`/`rhythmCost` (prevents quantized beats from flamming against live drummers or incompatible half-time folds).
