@@ -104,6 +104,12 @@ Power users can also choose an explicit energy arc preset (`"auto"`, `"journey"`
 
 Both mix modes need at least three Spotify tracks. Missing audio features are allowed (with a warning if `>30%` fail to load). In-place mixing keeps other identifiable entries in their original slots in the finished order. If Spotify returns incomplete contents or entries without unique IDs, DJ Mix refuses to reorder.
 
+### Tune transitions
+
+After ordering, enable Spotify Mix on a playlist you own and choose **DJ Mix → Tune transitions**. This separate command needs a desktop client that exposes the native Mix editor. It scans Auto pairs through the last song and skips existing custom edits. Suggested changes are preselected. Compare **Hear Auto** and **Hear edit**, adjust both start times, overlap and available presets, then save only the edits you want. Free durations outside the beat grid turn beatmatching off. Spotify limits the maximum overlap.
+
+The scan requests synchronized lyric timing from Spotify. Lines can miss backing vocals or include instrumental gaps. Missing timing leaves manual controls available without an automatic suggestion. Saving affects everyone and can stop partway through. Use **Auto** in Spotify Mix to reset individual transitions. **Undo last reorder** only restores track order.
+
 **For shared playlists**, ask collaborators to pause edits while mixing. DJ Mix checks the order before writing and after each batch. Spotify can still accept a concurrent change between checks. If progress pauses, wait for Spotify to sync and inspect **Custom order**. Open DJ Mix and choose **Resume if unchanged** or **Restore interrupted order**. These actions require confirmation and an exact match to the last confirmed or pending order. If someone edited the list, review it before starting over. Recovery is in memory for up to five interrupted playlists and ends on reload. It cannot recover a session from an older installation.
 
 ## Seed Crawler

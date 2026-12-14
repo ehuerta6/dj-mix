@@ -49,8 +49,12 @@ const DJMixPlaylist = (() => {
         new Set(items.map((e) => e.uid)).size !== items.length) {
       throw Error("cannot verify all playlist entries");
     }
+    const isMix = metadata.formatListData?.attributes?.mix === "true";
     return {
       name: metadata.name,
+      isMix,
+      customMix: metadata.isOwnedBySelf === true && isMix &&
+        metadata.formatListData.attributes["mix-type"] !== "only-auto",
       isCollaborative: metadata.isCollaborative === true || metadata.isOwnedBySelf === false,
       items: items.map((item) => ({ ...item })),
     };
@@ -86,32 +90,71 @@ const DJMixPlaylist = (() => {
       const low = [], high = [];
       for (const row of current) (run.get(row.uid) & bit ? high : low).push(row);
       if (same(current, low.concat(high))) continue;
-      const front = low.length <= high.length;
-      const rows = front ? low : high;
-      // Prepend chunks last-to-first, or append them first-to-last.
+      let p = 0;
+      while (p < low.length && current[p].uid === low[p].uid) p++;
+      let s = 0;
+      while (s < high.length && current[current.length - 1 - s].uid === high[high.length - 1 - s].uid) s++;
+      const lowMove = low.slice(p);
+      const highMove = high.slice(0, high.length - s);
+      // Never include the "start" or "end" anchor inside the moved batch.
+      const front = s > 0 || lowMove.length <= highMove.length;
+      const rows = front ? lowMove : highMove;
+      const anchor = front ? (p === 0 ? { before: "start" } : { after: current[p - 1] }) : { after: "end" };
+      // Prepend chunks last-to-first (after prefix p), or append them first-to-last.
       for (let i = 0; i < rows.length; i += 500) {
         const end = rows.length - i;
         const batch = front ? rows.slice(Math.max(0, end - 500), end) : rows.slice(i, i + 500);
         const moved = new Set(batch.map((e) => e.uid));
         const rest = current.filter((e) => !moved.has(e.uid));
-        const next = front ? batch.concat(rest) : rest.concat(batch);
+        const next = front
+          ? rest.slice(0, p).concat(batch, rest.slice(p))
+          : rest.concat(batch);
         if (same(current, next)) continue;
-        yield { batch, position: front ? { before: "start" } : { after: "end" }, next };
+        yield { batch, position: anchor, next };
         current = next;
       }
     }
   }
 
+  // Contiguous-block fallback: every move is a single contiguous slice placed
+  // strictly after an already-settled prefix (never discontiguous, never collides with anchor).
+  function* contiguousMoves(start, desired) {
+    let cur = start.slice();
+    let k = 0;
+    while (k < desired.length) {
+      while (k < desired.length && cur[k].uid === desired[k].uid) k++;
+      if (k >= desired.length) break;
+      const pos = cur.findIndex((e, idx) => idx >= k && e.uid === desired[k].uid);
+      if (pos < 0) throw Error("invalid playlist order");
+      let len = 1;
+      while (pos + len < cur.length && k + len < desired.length && cur[pos + len].uid === desired[k + len].uid) len++;
+      const batch = cur.slice(pos, pos + len);
+      const position = k === 0 ? { before: "start" } : { after: cur[k - 1] };
+      const next = cur.slice(0, k).concat(batch, cur.slice(k, pos), cur.slice(pos + len));
+      yield { batch, position, next };
+      cur = next;
+      k += len;
+    }
+  }
+
   // Retain references to verified orders only. A replica may lag several
-  // moves behind. Poll reads, never resend a write on an ambiguous result.
+  // moves behind or momentarily expose a mid-batch order while Spotify
+  // applies a multi-row move. Poll reads, never resend a write on an ambiguous result.
   async function verifyMove(uri, history, next, shared) {
-    for (const delay of [shared ? 200 : 0, 200, 400, 800, 1600, 2400]) {
+    let lastItems = null;
+    for (const delay of [shared ? 200 : 0, 200, 400, 800, 1600, 2400, 3200]) {
       if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
       const { items } = await read(uri);
-      if (same(items, next)) return;
-      if (!history.some(order => same(items, order))) {
+      if (same(items, next)) return items;
+      if (!sameEntrySet(next, items)) {
         throw Error("Another order or different entries appeared. Check Custom order.");
       }
+      lastItems = items;
+    }
+    if (lastItems && !history.some(order => same(lastItems, order))) {
+      const err = Error("Another order or different entries appeared. Check Custom order.");
+      err.settledItems = lastItems;
+      throw err;
     }
     throw Error("Spotify is still showing an earlier order. Wait for sync.");
   }
@@ -127,31 +170,65 @@ const DJMixPlaylist = (() => {
     }
 
     const isCollaborative = !!(snapshot.isCollaborative || preRead.isCollaborative);
+    const isMix = !!(snapshot.isMix || preRead.isMix);
     const history = [original];
     let expected = original;
     let pending;
     const key = id(uri);
     interrupted.delete(key);
     let verified = 0;
+
+    async function runStep(batch, position, next, label) {
+      DJMixUI.progress(uri, "Updating playlist", label);
+      if (verified && isCollaborative) await verifyMove(uri, history, expected, true);
+      pending = next;
+      // A transport timeout can occur after Spotify committed the move.
+      // Never replay it. Require the same exact readback as a normal response.
+      let timedOut = false;
+      try {
+        await Spicetify.Platform.PlaylistAPI.move(uri, batch, position);
+      } catch (error) {
+        if (error?.name !== "TimeoutError" && error?.code !== "ETIMEDOUT") throw error;
+        timedOut = true;
+      }
+      await verifyMove(uri, history, next, isCollaborative || timedOut);
+      if (timedOut) await verifyMove(uri, history, next, true);
+      expected = next;
+      verified++;
+      history.push(next);
+    }
+
     try {
-      for (const { batch, position, next } of moves(original, desired)) {
-        DJMixUI.progress(uri, "Updating playlist", `Verifying move ${verified + 1}`);
-        if (verified && isCollaborative) await verifyMove(uri, history, expected, true);
-        pending = next;
-        // A transport timeout can occur after Spotify committed the move.
-        // Never replay it. Require the same exact readback as a normal response.
-        let timedOut = false;
-        try {
-          await Spicetify.Platform.PlaylistAPI.move(uri, batch, position);
-        } catch (error) {
-          if (error?.name !== "TimeoutError" && error?.code !== "ETIMEDOUT") throw error;
-          timedOut = true;
+      if (isMix) {
+        // Spotify Mixed playlists do not reliably preserve discontiguous multi-row
+        // batches (private or collaborative). Sync via single contiguous blocks directly.
+        for (const { batch, position, next } of contiguousMoves(original, desired)) {
+          await runStep(batch, position, next, `Syncing track block ${verified + 1}`);
         }
-        await verifyMove(uri, history, next, isCollaborative || timedOut);
-        if (timedOut) await verifyMove(uri, history, next, true);
-        expected = next;
-        verified++;
-        history.push(next);
+      } else {
+        let fellBack = false;
+        for (const { batch, position, next } of moves(original, desired)) {
+          try {
+            await runStep(batch, position, next, `Verifying move ${verified + 1}`);
+          } catch (stepErr) {
+            // On a private playlist, if Spotify's multi-row move settled to a valid
+            // permutation of the exact same tracks, switch to contiguous-block moves.
+            if (!isCollaborative && stepErr?.settledItems && sameEntrySet(original, stepErr.settledItems)) {
+              console.warn("[DJ Mix] Multi-row move settled to unexpected order; switching to contiguous-block sync.");
+              const live = entries(stepErr.settledItems);
+              expected = live;
+              history.push(live);
+              fellBack = true;
+              break;
+            }
+            throw stepErr;
+          }
+        }
+        if (fellBack) {
+          for (const { batch, position, next } of contiguousMoves(expected, desired)) {
+            await runStep(batch, position, next, `Syncing track block ${verified + 1}`);
+          }
+        }
       }
       if (!same(expected, desired)) throw Error("unexpected final order");
 
@@ -160,7 +237,7 @@ const DJMixPlaylist = (() => {
         await verifyMove(uri, history, desired, true);
       }
     } catch (e) {
-      const known = [expected, pending].filter(Boolean);
+      const known = [...history, pending].filter(Boolean);
       interrupted.set(key, { original: prior?.original ?? original, desired, restoring, known });
       if (interrupted.size > 5) interrupted.delete(interrupted.keys().next().value);
       throw Error(`Paused after ${verified} verified move${verified === 1 ? "" : "s"}. ${e.message} Use DJ Mix → Resume if unchanged.`);
@@ -177,7 +254,12 @@ const DJMixPlaylist = (() => {
   async function recover(uri, rollback = false) {
     const key = id(uri), saved = interrupted.get(key);
     const snapshot = await read(uri);
-    if (!saved || !saved.known.some(order => same(order, snapshot.items)))
+    if (saved && !sameEntrySet(saved.original, snapshot.items)) interrupted.delete(key);
+    const matchesKnown = !!saved && (
+      saved.known.some(order => same(order, snapshot.items)) ||
+      (!snapshot.isCollaborative && sameEntrySet(saved.original, snapshot.items))
+    );
+    if (!matchesKnown)
       throw Error("Order differs from the last move. Wait for sync or start a new mix after reviewing Custom order.");
     const target = rollback ? saved.original : saved.desired;
     if (!await DJMixUI.confirm(snapshot.name, rollback ? "Restore order before interruption" : "Resume interrupted reorder", target.length)) return;

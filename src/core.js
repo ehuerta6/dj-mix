@@ -2376,6 +2376,55 @@ const DJMixCore = (() => {
     return a.totalTransitionCost < b.totalTransitionCost;
   }
 
+  // A good mean score can hide a run of difficult transitions. Work backwards
+  // so the final track gets the same checks as the opening. A swap must clear
+  // the problem edge without moving a new vocal clash to another position.
+  async function repairVocalRuns(tracks, order, weights, pin=0) {
+    const out=order.slice();
+    const artists=tracks.map(trackArtistKeys), energies=tracks.map(dancefloorEnergy);
+    const clash=(u,v)=> {
+      const a=tracks[u], b=tracks[v];
+      if (boundaryVocal(a,"outro")==null || boundaryVocal(b,"intro")==null) return false;
+      const delta=energies[u]!=null && energies[v]!=null ? energies[v]-energies[u] : 0;
+      return vocalClashCost(a,b,a.cam && b.cam ? keyCost(a.cam,b.cam,{a,b,energyDelta:delta}) : 0)>=1.8;
+    };
+    const cost=(u,v)=>transitionCost(tracks[u],tracks[v],
+      energies[u]!=null && energies[v]!=null ? energies[v]-energies[u] : 0,weights);
+    const last=out.length-1;
+    for(let i=last;i>=1;i--){
+      if (i%128===0) await new Promise(resolve=>setTimeout(resolve,0));
+      if (!clash(out[i-1],out[i])) continue;
+      let best=null, bestGain=0;
+      for(const p of [i,i-1]){
+        // Keep the energy anchors intact as sets, but allow repairs within each end.
+        const lo=p<pin ? 0 : p>last-pin ? last-pin+1 : pin;
+        const hi=p<pin ? pin-1 : p>last-pin ? last : last-pin;
+        for(let j=Math.max(lo,p-16);j<=Math.min(hi,p+16);j++){
+          if (j===p || (energies[out[p]]!=null && energies[out[j]]!=null && Math.abs(energies[out[p]]-energies[out[j]])>0.15)) continue;
+          const at=k=>out[k===p?j:k===j?p:k];
+          if (clash(at(i-1),at(i))) continue;
+          let gain=0, valid=true;
+          for(const k of new Set([p-1,p,j-1,j])){
+            if(k<0 || k>=last) continue;
+            const u=at(k), v=at(k+1), a=tracks[u], b=tracks[v];
+            if ((clash(u,v) && !clash(out[k],out[k+1])) || offWheel(a.cam,b.cam) ||
+                !validBpm(a.bpm) || !validBpm(b.bpm) || bpmDiffPct(a.bpm,b.bpm).pct>0.06 ||
+                (baseTitle(a) && baseTitle(a)===baseTitle(b))) {valid=false;break;}
+            gain+=cost(out[k],out[k+1])-cost(u,v);
+          }
+          if (!valid || gain<=bestGain) continue;
+          for(const k of [p,j]) for(const d of [-2,-1,1,2]) {
+            if(k+d>=0 && k+d<=last && hasArtistOverlap(artists[at(k)],artists[at(k+d)]) &&
+                !hasArtistOverlap(artists[out[k]],artists[out[k+d]])) valid=false;
+          }
+          if(valid){best=[p,j];bestGain=gain;}
+        }
+      }
+      if(best){const [p,j]=best; [out[p],out[j]]=[out[j],out[p]];}
+    }
+    return out;
+  }
+
   // Public optimizer: enforces strict quarantine of unmixable tracks at the end
   // and scales seamlessly from small (<=50) to huge (500-5,000+) playlists via
   // sparse k-NN + BPM-corridor-first partitioning + Portal Boundary Stitching + POPMUSIC overlapping windows.
@@ -2397,10 +2446,14 @@ const DJMixCore = (() => {
     const dna = opts.dna || analyzePlaylist(mixTracks);
     const weights = PROFILE_WEIGHTS[dna.mixProfile] || PROFILE_WEIGHTS.balanced;
 
+    const refine = async (ids,pin=0) => {
+      const spaced = await repairArtistCollisions(tracks,ids,dna,weights,{pinEdgeCount:pin});
+      return repairVocalRuns(tracks,spaced,weights,pin);
+    };
     const MAX_SECTION = 450;
     if (m <= MAX_SECTION) {
       const local = await orderSection(mixTracks, { ...opts, dna });
-      let out = await repairArtistCollisions(tracks, local.map((li) => mixIndices[li]), dna, weights);
+      let out = await refine(local.map(li => mixIndices[li]));
       if (preset === "auto") {
         const candFull = out.concat(unmixIndices);
         const inputFull = mixIndices.concat(unmixIndices);
@@ -2415,7 +2468,7 @@ const DJMixCore = (() => {
             initOrder: Array.from({ length: m }, (_, i) => i),
             seed: seed + 997,
           });
-          const polishedOut = await repairArtistCollisions(tracks, polishedLocal.map((li) => mixIndices[li]), dna, weights);
+          const polishedOut = await refine(polishedLocal.map(li => mixIndices[li]));
           const polishedFull = polishedOut.concat(unmixIndices);
           const polishedRep = check(tracks, polishedFull, { dna });
           let bestFull = isBetterMixReport(candRep, inputRep) ? candFull : inputFull;
@@ -2643,7 +2696,7 @@ const DJMixCore = (() => {
       const winScores = [];
       const minLo = anchorPin;
       const maxLo = copy.length - anchorPin - winSize;
-      for (let lo = minLo; lo <= maxLo; lo += stride) {
+      for (let lo = minLo; lo <= maxLo; lo = Math.min(maxLo, lo + stride)) {
         let sum = 0;
         for (let p = lo; p < lo + winSize - 1; p++) {
           const a = tracks[copy[p]], b = tracks[copy[p + 1]];
@@ -2651,6 +2704,7 @@ const DJMixCore = (() => {
           sum += transitionCost(a, b, (ea != null && eb != null) ? (eb - ea) : 0, weights);
         }
         winScores.push([sum, lo]);
+        if (lo === maxLo) break;
       }
       winScores.sort((a, b) => b[0] - a[0]);
       const count = Math.min(maxWins, winScores.length);
@@ -2704,7 +2758,7 @@ const DJMixCore = (() => {
       Math.abs(endMean(polishedOrder, m - anchorPin, anchorPin) - targets[m - 1]) <= Math.abs(endMean(out, m - anchorPin, anchorPin) - targets[m - 1]) + 0.02
     );
     if ((!globalArc || arcError(polishedOrder) <= arcError(out) + 0.005 * m) && endGuardOk) out = polishedOrder;
-    out = await repairArtistCollisions(tracks, out, dna, weights, { pinEdgeCount: anchorPin });
+    out = await refine(out, anchorPin);
 
     // No-regression safeguard for Automatic mode: never degrade an already well-ordered playlist
     if (preset === "auto") {
@@ -2717,7 +2771,7 @@ const DJMixCore = (() => {
         if (polished.length >= 60 && popSteps >= 500) {
           polished = await polishWorstWindows(polished, 8, Math.floor(popSteps * 0.7), seed + 2111);
         }
-        polished = await repairArtistCollisions(tracks, polished, dna, weights);
+        polished = await refine(polished);
         const polishedFull = polished.concat(unmixIndices);
         const polishedRep = check(tracks, polishedFull, { dna });
         let bestFull = isBetterMixReport(candRep, inputRep) ? candFull : inputFull;
@@ -3108,6 +3162,7 @@ const DJMixCore = (() => {
     bpmCost,
     boundaryVocal,
     vocalClashCost,
+    repairVocalRuns,
     phrasingCost,
     boundaryDensity,
     densityMudCost,

@@ -18,6 +18,14 @@ For the balanced profile, tempo has weight 2.35, Camelot harmony 1.90, rhythm 0.
 - Energy combines available energy, danceability, normalized loudness and folded tempo with weights 0.45, 0.25, 0.15 and 0.15. Tempo alone gives no energy estimate. Equal measurements share a rank. Warm-up, peak, journey, cool-down and chill presets shape the target rank over the set.
 - The optimizer uses multiple starts, late acceptance hill climbing and local moves. Long playlists use sections of up to 450 tracks, boundary refinement and overlapping windows. Unmixable and high-speech tracks go at the end in their original relative order.
 
+A backward pass tries swaps within 16 positions to remove likely vocal clashes without introducing new ones. Opening and closing energy sections keep their members. The final partial window is included in long-set scoring.
+
+### Native transition editor
+
+[The timing planner](../src/transitions.js) compares synchronized lyric intervals on the same playback clock, adjusting for track B speed. It pads lines by 250 ms and requires at least 350 ms less shared vocal time to suggest an edit. Beatmatched searches move by whole bars. Free fades test shorter overlaps and line boundaries. Early exits and late entries cost extra. This estimates vocal activity without measuring the audio or simulating effects.
+
+Saving is sequential. Each edit checks the pair by occurrence, existing custom settings and neighboring overlaps, then verifies the saved timing, preset ID and pair order. A failed check stops further writes. Previously saved edits remain.
+
 ## Discovery
 
 The crawler explores tracks, artists, releases, labels, collaborators and credits. It ranks candidates by graph proximity, audio and diversity. In each priority group it tries one release per artist before a second. Attempts, including empty releases, count against round budgets of 10, 8 and then 5.

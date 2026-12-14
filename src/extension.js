@@ -668,6 +668,111 @@
     }
   }
 
+  async function tuneTransitions(uri) {
+    const api = Platform.PlaylistMixingAPI;
+    const T = DJMixTransitions;
+    if (!["getComposedTransitionForTrackPair","getCustomTransitionForTrackPair","invalidateTransitionCache",
+          "setTransitionForTrack","playTransitionPreview","stopTransitionPreview"].every(k => typeof api?.[k] === "function"))
+      throw Error("This Spotify client does not expose the Mix editor.");
+    const read = async () => {
+      const snapshot = await playlists.read(uri);
+      if (!snapshot.customMix) throw Error("Enable Mix on a playlist you own with editable transitions.");
+      return snapshot.items;
+    };
+    const items = await read();
+    const stats = {custom:0,missing:0,unavailable:0,styles:[]};
+    const limited=e=>Number(e?.status ?? e?.code)===429;
+    // Match Spotify's native preset enum only when the client supplies these styles.
+    const styles={1:"Fade",2:"EQ swap",3:"Bass swap",4:"Bass swap + filter in",
+      5:"Bass swap + filter out",6:"Bass swap + echo",8:"Filter out",9:"Filter in",10:"Filter in/out",11:"Cut"};
+    const ids=Object.keys(styles).map(Number);
+    try {
+      stats.max=await api.getMaxTransitionLength?.();
+      const result=await api.getStylesForPresetIds?.(ids);
+      if (result?.presetStyles?.length===ids.length)
+        stats.styles=ids.filter((id,i)=>result.presetStyles[i]?.volumeStyle).map(id=>({id,name:styles[id]}));
+    } catch(e) { if(limited(e)) throw e; }
+    const cache = new Map();
+    let lyricCooldown = false;
+    async function vocals(t) {
+      if (cache.has(t.uri)) return cache.get(t.uri);
+      if (lyricCooldown || !Spicetify.CosmosAsync?.get) return null;
+      const image = t.album?.images?.[0]?.url || t.images?.[0]?.url || "";
+      const path = image ? "/image/"+encodeURIComponent(image) : "";
+      let timing = null;
+      try {
+        const data = await Spicetify.CosmosAsync.get("https://spclient.wg.spotify.com/color-lyrics/v2/track/"+
+          t.uri.split(":")[2]+path+"?format=json&vocalRemoval=false");
+        if ([401,403,429].includes(Number(data?.code ?? data?.status))) lyricCooldown = true;
+        timing = T.intervals(data?.lyrics,t.duration?.milliseconds);
+      } catch (e) {
+        if ([401,403,429].includes(Number(e?.status ?? e?.code))) lyricCooldown = true;
+      }
+      cache.set(t.uri,timing);
+      return timing;
+    }
+    const rows=[];
+    const scan = DJMixUI.scanStatus();
+    try {
+      api.invalidateTransitionCache(uri);
+      for (let i=0; i<items.length-1; i++) {
+        if (scan.cancelled()) return;
+        scan.update(i+1,items.length-1,rows.length);
+        const a=items[i], b=items[i+1];
+        if (!supported(a) || !supported(b) || !a.duration?.milliseconds || !b.duration?.milliseconds) {
+          stats.unavailable++;
+          continue;
+        }
+        if (i) await new Promise(resolve=>setTimeout(resolve,220));
+        if (scan.cancelled()) return;
+        const ctx=T.context(a,b);
+        let current;
+        try {
+          if (await api.getCustomTransitionForTrackPair(uri,a.uri,b.uri,ctx)) { stats.custom++; continue; }
+          current=await api.getComposedTransitionForTrackPair(uri,a.uri,b.uri,ctx);
+        } catch(e) {
+          if (limited(e)) throw e;
+          stats.unavailable++;
+          continue;
+        }
+        const o=current?.overlap;
+        // Native Auto can include pre-roll. Only its unedited preview keeps that padding.
+        const base=T.recipe(current,a,b,o?.startBMs<0 ? {...o,startBMs:0} : o);
+        if (!base) { stats.unavailable++; continue; }
+        const A=await vocals(a), B=await vocals(b);
+        if (!A || !B) stats.missing++;
+        const choices=[];
+        if (T.clashMs(current.overlap,A,B)>=350 && api.getAutoTransitionCandidatesForTrackPair) {
+          let pair;
+          try { pair=await api.getAutoTransitionCandidatesForTrackPair(a.uri,b.uri,ctx); }
+          catch(e) { if(limited(e)) throw e; }
+          if (pair?.autoTransition) choices.push(pair.autoTransition);
+          if (pair?.beatmatchedCandidate && pair.beatmatchOverrideAllowed!==false) choices.push(pair.beatmatchedCandidate);
+        }
+        const candidate=T.plan(a,b,current,choices,A,B);
+        const proposed=stats.max>0 && candidate?.transition.overlap.durationMs>stats.max ? null : candidate;
+        if (scan.cancelled()) return;
+        rows.push({a,b,index:i,current,base,transition:base,choices,linesA:A,linesB:B,...proposed,
+          suggested:proposed?.transition,selected:!!proposed});
+      }
+    } finally { scan.close(); }
+    if (!rows.length) throw Error("No editable Auto transitions found. Existing custom transitions were preserved.");
+    let savedTotal = 0;
+    const onSave = async (batch, onProgress) => {
+      const count = await T.save(api, uri, batch, read, onProgress);
+      savedTotal += count;
+      return count;
+    };
+    const selected = await DJMixUI.tune(rows, stats, api, uri, onSave);
+    if (selected?.length) {
+      await onSave(selected, (n, total) => DJMixUI.progress(uri, "Saving transitions", n + " / " + total));
+    }
+    if (savedTotal > 0) {
+      say(`Verified ${savedTotal} custom transition${savedTotal === 1 ? "" : "s"}. Playlist order unchanged.`);
+    }
+    return savedTotal;
+  }
+
   Spicetify.SVGIcons["dj-mix"] =
     '<circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="8" cy="8" r="2" fill="currentColor"/><path d="M8 1.5v3M14.5 8h-3M8 14.5v-3M1.5 8h3" stroke="currentColor" stroke-width="1.3"/>';
   const { Item, SubMenu } = Spicetify.ContextMenu;
@@ -679,6 +784,8 @@
     new Item("Crawl playlist from this", (uris) => openCrawler(uris)),
     new Item("Add to Seed Crawler tray", (uris) => addToTray(uris)),
     new Item("Open Seed Crawler tray", () => openCrawler([]), () => loadTray().length > 0),
+    new Item("Tune transitions", ([uri]) => playlists.run(uri, () => tuneTransitions(uri)),
+      ([uri]) => URI.isPlaylistV1OrV2(uri)),
     ...["Resume if unchanged", "Restore interrupted order"].map((label, i) =>
       new Item(label, ([uri]) => playlists.run(uri, () => playlists.recover(uri, i === 1)),
         ([uri]) => URI.isPlaylistV1OrV2(uri) && playlists.canResume(uri))),

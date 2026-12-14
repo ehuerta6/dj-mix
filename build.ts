@@ -10,6 +10,7 @@ const body = [
   core,
   crawler,
   crawlerAdapter,
+  readFileSync("src/transitions.js", "utf8").split("\nif (typeof module")[0],
   readFileSync("src/ui.js", "utf8"),
   readFileSync("src/playlist.js", "utf8"),
   readFileSync("src/extension.js", "utf8"),

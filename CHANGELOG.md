@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Check vocal clashes through the final pair and add optional native Mix timing, preset, preview and verified save controls.
+
 - Scale proposed overlaps to both cue windows. Flag uncertain handoffs in the review panel, skip episode gaps and retain vocal risk for unapplied cuts.
 - Rotate release searches across artists, keep Tight close to individual references and avoid backfilling extreme mismatches based on pool size.
 - Report selected audio coverage and [evaluate discovery by new artists](docs/audit-2026-12-13/review.md).

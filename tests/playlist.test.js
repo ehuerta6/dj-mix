@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 const core = require("../src/core.js");
 const crawler = require("../src/crawler.js");
 const source = [
+  readFileSync("src/transitions.js", "utf8"),
   readFileSync("src/ui.js", "utf8"),
   readFileSync("src/crawler-adapter.js", "utf8"),
   readFileSync("src/playlist.js", "utf8"),

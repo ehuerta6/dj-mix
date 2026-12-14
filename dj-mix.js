@@ -2378,6 +2378,55 @@ const DJMixCore = (() => {
     return a.totalTransitionCost < b.totalTransitionCost;
   }
 
+  // A good mean score can hide a run of difficult transitions. Work backwards
+  // so the final track gets the same checks as the opening. A swap must clear
+  // the problem edge without moving a new vocal clash to another position.
+  async function repairVocalRuns(tracks, order, weights, pin=0) {
+    const out=order.slice();
+    const artists=tracks.map(trackArtistKeys), energies=tracks.map(dancefloorEnergy);
+    const clash=(u,v)=> {
+      const a=tracks[u], b=tracks[v];
+      if (boundaryVocal(a,"outro")==null || boundaryVocal(b,"intro")==null) return false;
+      const delta=energies[u]!=null && energies[v]!=null ? energies[v]-energies[u] : 0;
+      return vocalClashCost(a,b,a.cam && b.cam ? keyCost(a.cam,b.cam,{a,b,energyDelta:delta}) : 0)>=1.8;
+    };
+    const cost=(u,v)=>transitionCost(tracks[u],tracks[v],
+      energies[u]!=null && energies[v]!=null ? energies[v]-energies[u] : 0,weights);
+    const last=out.length-1;
+    for(let i=last;i>=1;i--){
+      if (i%128===0) await new Promise(resolve=>setTimeout(resolve,0));
+      if (!clash(out[i-1],out[i])) continue;
+      let best=null, bestGain=0;
+      for(const p of [i,i-1]){
+        // Keep the energy anchors intact as sets, but allow repairs within each end.
+        const lo=p<pin ? 0 : p>last-pin ? last-pin+1 : pin;
+        const hi=p<pin ? pin-1 : p>last-pin ? last : last-pin;
+        for(let j=Math.max(lo,p-16);j<=Math.min(hi,p+16);j++){
+          if (j===p || (energies[out[p]]!=null && energies[out[j]]!=null && Math.abs(energies[out[p]]-energies[out[j]])>0.15)) continue;
+          const at=k=>out[k===p?j:k===j?p:k];
+          if (clash(at(i-1),at(i))) continue;
+          let gain=0, valid=true;
+          for(const k of new Set([p-1,p,j-1,j])){
+            if(k<0 || k>=last) continue;
+            const u=at(k), v=at(k+1), a=tracks[u], b=tracks[v];
+            if ((clash(u,v) && !clash(out[k],out[k+1])) || offWheel(a.cam,b.cam) ||
+                !validBpm(a.bpm) || !validBpm(b.bpm) || bpmDiffPct(a.bpm,b.bpm).pct>0.06 ||
+                (baseTitle(a) && baseTitle(a)===baseTitle(b))) {valid=false;break;}
+            gain+=cost(out[k],out[k+1])-cost(u,v);
+          }
+          if (!valid || gain<=bestGain) continue;
+          for(const k of [p,j]) for(const d of [-2,-1,1,2]) {
+            if(k+d>=0 && k+d<=last && hasArtistOverlap(artists[at(k)],artists[at(k+d)]) &&
+                !hasArtistOverlap(artists[out[k]],artists[out[k+d]])) valid=false;
+          }
+          if(valid){best=[p,j];bestGain=gain;}
+        }
+      }
+      if(best){const [p,j]=best; [out[p],out[j]]=[out[j],out[p]];}
+    }
+    return out;
+  }
+
   // Public optimizer: enforces strict quarantine of unmixable tracks at the end
   // and scales seamlessly from small (<=50) to huge (500-5,000+) playlists via
   // sparse k-NN + BPM-corridor-first partitioning + Portal Boundary Stitching + POPMUSIC overlapping windows.
@@ -2399,10 +2448,14 @@ const DJMixCore = (() => {
     const dna = opts.dna || analyzePlaylist(mixTracks);
     const weights = PROFILE_WEIGHTS[dna.mixProfile] || PROFILE_WEIGHTS.balanced;
 
+    const refine = async (ids,pin=0) => {
+      const spaced = await repairArtistCollisions(tracks,ids,dna,weights,{pinEdgeCount:pin});
+      return repairVocalRuns(tracks,spaced,weights,pin);
+    };
     const MAX_SECTION = 450;
     if (m <= MAX_SECTION) {
       const local = await orderSection(mixTracks, { ...opts, dna });
-      let out = await repairArtistCollisions(tracks, local.map((li) => mixIndices[li]), dna, weights);
+      let out = await refine(local.map(li => mixIndices[li]));
       if (preset === "auto") {
         const candFull = out.concat(unmixIndices);
         const inputFull = mixIndices.concat(unmixIndices);
@@ -2417,7 +2470,7 @@ const DJMixCore = (() => {
             initOrder: Array.from({ length: m }, (_, i) => i),
             seed: seed + 997,
           });
-          const polishedOut = await repairArtistCollisions(tracks, polishedLocal.map((li) => mixIndices[li]), dna, weights);
+          const polishedOut = await refine(polishedLocal.map(li => mixIndices[li]));
           const polishedFull = polishedOut.concat(unmixIndices);
           const polishedRep = check(tracks, polishedFull, { dna });
           let bestFull = isBetterMixReport(candRep, inputRep) ? candFull : inputFull;
@@ -2645,7 +2698,7 @@ const DJMixCore = (() => {
       const winScores = [];
       const minLo = anchorPin;
       const maxLo = copy.length - anchorPin - winSize;
-      for (let lo = minLo; lo <= maxLo; lo += stride) {
+      for (let lo = minLo; lo <= maxLo; lo = Math.min(maxLo, lo + stride)) {
         let sum = 0;
         for (let p = lo; p < lo + winSize - 1; p++) {
           const a = tracks[copy[p]], b = tracks[copy[p + 1]];
@@ -2653,6 +2706,7 @@ const DJMixCore = (() => {
           sum += transitionCost(a, b, (ea != null && eb != null) ? (eb - ea) : 0, weights);
         }
         winScores.push([sum, lo]);
+        if (lo === maxLo) break;
       }
       winScores.sort((a, b) => b[0] - a[0]);
       const count = Math.min(maxWins, winScores.length);
@@ -2706,7 +2760,7 @@ const DJMixCore = (() => {
       Math.abs(endMean(polishedOrder, m - anchorPin, anchorPin) - targets[m - 1]) <= Math.abs(endMean(out, m - anchorPin, anchorPin) - targets[m - 1]) + 0.02
     );
     if ((!globalArc || arcError(polishedOrder) <= arcError(out) + 0.005 * m) && endGuardOk) out = polishedOrder;
-    out = await repairArtistCollisions(tracks, out, dna, weights, { pinEdgeCount: anchorPin });
+    out = await refine(out, anchorPin);
 
     // No-regression safeguard for Automatic mode: never degrade an already well-ordered playlist
     if (preset === "auto") {
@@ -2719,7 +2773,7 @@ const DJMixCore = (() => {
         if (polished.length >= 60 && popSteps >= 500) {
           polished = await polishWorstWindows(polished, 8, Math.floor(popSteps * 0.7), seed + 2111);
         }
-        polished = await repairArtistCollisions(tracks, polished, dna, weights);
+        polished = await refine(polished);
         const polishedFull = polished.concat(unmixIndices);
         const polishedRep = check(tracks, polishedFull, { dna });
         let bestFull = isBetterMixReport(candRep, inputRep) ? candFull : inputFull;
@@ -3110,6 +3164,7 @@ const DJMixCore = (() => {
     bpmCost,
     boundaryVocal,
     vocalClashCost,
+    repairVocalRuns,
     phrasingCost,
     boundaryDensity,
     densityMudCost,
@@ -5158,6 +5213,192 @@ const DJMixCrawlerAdapter = (() => {
 })();
 
 
+// Optional native Mix editor. All times are milliseconds in the source tracks.
+// Keep Spotify's preset and its curves together with the overlap that produced it.
+const DJMixTransitions = (() => {
+  const finite = Number.isFinite;
+  const length = t => t.duration?.milliseconds ?? t.durationMs;
+  const context = (a,b) => ({trackAUid:a.uid, trackBUid:b.uid});
+  const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+  // Retain timing only. Lines are an approximation, not isolated vocal stems.
+  function intervals(lyrics, duration) {
+    if (!["LINE_SYNCED","SYLLABLE_SYNCED"].includes(lyrics?.syncType) ||
+        !Array.isArray(lyrics.lines) || !finite(duration)) return null;
+    const result = [];
+    let prev = -1;
+    for (let i=0; i<lyrics.lines.length; i++) {
+      const line = lyrics.lines[i];
+      const start = Number(line?.startTimeMs);
+      if (line?.startTimeMs == null || !finite(start) || start < prev || start < 0 || start > duration) return null;
+      prev = start;
+      if (!/[\p{L}\p{N}]/u.test(line.words || "")) continue;
+      const end = Number(line.endTimeMs);
+      const next = Number(lyrics.lines[i+1]?.startTimeMs);
+      const until = end > start ? end : next > start ? next : Math.min(duration, start+6500);
+      const last = result.at(-1);
+      const stop = Math.min(duration, until+250);
+      if (last && start-250 <= last[1]) last[1] = Math.max(last[1],stop);
+      else result.push([Math.max(0,start-250),stop]);
+    }
+    return result.length ? result : null;
+  }
+
+  function clashMs(o, linesA, linesB) {
+    if (!linesA || !linesB) return null;
+    let total = 0;
+    const speed = o.speedB || 1;
+    for (const [from,to] of linesA) {
+      if (to <= o.startAMs) continue;
+      if (from >= o.startAMs+o.durationMs) break;
+      for (const [start,end] of linesB) {
+        if (end <= o.startBMs) continue;
+        if (start >= o.startBMs + o.durationMs*speed) break;
+        const lo = Math.max(0,from-o.startAMs,(start-o.startBMs)/speed);
+        const hi = Math.min(o.durationMs,to-o.startAMs,(end-o.startBMs)/speed);
+        total += Math.max(0,hi-lo);
+      }
+    }
+    return Math.round(total);
+  }
+
+  function fits(o,a,b) {
+    return !!o && !!a.uid && !!b.uid && a.uid !== b.uid &&
+      (!o.trackARowId || o.trackARowId===a.uid) && (!o.trackBRowId || o.trackBRowId===b.uid) &&
+      finite(length(a)) && finite(length(b)) && finite(o.speedB ?? 1) && (o.speedB ?? 1)>0 &&
+      o.trackAUri === a.uri && o.trackBUri === b.uri &&
+      finite(o.durationMs) && o.durationMs > 0 && finite(o.startAMs) && finite(o.startBMs) &&
+      o.startAMs >= 0 && o.startBMs >= 0 && o.startAMs+o.durationMs <= length(a) &&
+      o.startBMs+o.durationMs*(o.speedB || 1) <= length(b) &&
+      (!o.isBeatmatched || (finite(o.speedB) && o.speedB>0 && Number.isInteger(o.durationBars) && o.durationBars>0));
+  }
+
+  function recipe(base,a,b,o) {
+    if (base?.preset?.id == null || !fits(o,a,b)) return null;
+    return {...base, isOverlapOverride:true, isPresetIdOverride:true,
+      overlap:{...o,trackARowId:a.uid,trackBRowId:b.uid}};
+  }
+
+  // Search relative to Spotify's beat alignment. Move by whole bars only,
+  // and charge for music lost to a late entry or early exit.
+  function plan(a,b,current,candidates,linesA,linesB) {
+    const original = current?.overlap;
+    if (!original || original.trackAUri !== a.uri || original.trackBUri !== b.uri) return null;
+    const initial = clashMs(original,linesA,linesB);
+    if (initial == null || initial < 350) return null;
+    let best = null, cost = initial;
+    for (const base of [current,...candidates]) {
+      const o = base?.overlap;
+      if (!o || base.preset?.id == null || o.trackAUri !== a.uri || o.trackBUri !== b.uri) continue;
+      function consider(window) {
+        if (!fits(window,a,b) || window.durationMs > original.durationMs) return;
+        const conflict = clashMs(window,linesA,linesB);
+        const lost = Math.max(0,original.startAMs+original.durationMs-window.startAMs-window.durationMs)
+          + Math.max(0,window.startBMs-original.startBMs);
+        // Don't solve simultaneous singing by slicing through a vocal line.
+        const exit=window.startAMs+window.durationMs;
+        if (exit<original.startAMs+original.durationMs && linesA.some(([s,e])=>s<exit && exit<e)) return;
+        if (window.startBMs>original.startBMs && linesB.some(([s,e])=>s<window.startBMs && window.startBMs<e)) return;
+        const score = conflict + 0.09*lost + 0.04*(original.durationMs-window.durationMs);
+        if (score >= cost || initial-conflict < 350) return;
+        cost = score;
+        best = {transition:recipe(base,a,b,window),initial,conflict};
+      }
+      consider(o);
+      // Free fades have no grid. Test shorter tails and actual lyric boundaries.
+      if (!o.isBeatmatched) {
+        const end=Math.min(length(a),o.startAMs+o.durationMs);
+        const exits=[end,...linesA.map(([start])=>start).filter(t=>t<=end && t>=end-30000)];
+        const entries=[o.startBMs,...linesB.map(([,stop])=>stop).filter(t=>t>=o.startBMs && t<=o.startBMs+30000)];
+        for (const durationMs of [o.durationMs,8000,4000,2000,1000]) {
+          if (durationMs>o.durationMs) continue;
+          for (const exit of exits) for (const startBMs of entries)
+            consider({...o,startAMs:exit-durationMs,startBMs,durationMs,durationBars:0});
+        }
+        continue;
+      }
+      if (!finite(o.speedB) || o.speedB<=0 || !Number.isInteger(o.durationBars) ||
+          o.durationBars<2 || o.durationBars>64 || !(o.durationMs>0)) continue;
+      const bar = o.durationMs/o.durationBars;
+      for (const n of new Set([o.durationBars,16,8,4,2])) {
+        if (n>o.durationBars) continue;
+        for (const x of [0,-2,2,-4,4,-8,8,-16,16,o.durationBars-n]) {
+          for (const y of [0,-2,2,-4,4,-8,8,-16,16]) {
+            consider({...o,startAMs:Math.round(o.startAMs+x*bar),startBMs:Math.round(o.startBMs+y*bar*o.speedB),
+              durationBars:n,durationMs:Math.round(bar*n)});
+          }
+        }
+      }
+    }
+    return best;
+  }
+
+  function sameRecipe(x,y) {
+    const a=x?.overlap,b=y?.overlap;
+    return !!a && !!b && x.preset?.id===y.preset?.id &&
+      a.trackAUri===b.trackAUri && a.trackBUri===b.trackBUri &&
+      (!a.trackARowId || !b.trackARowId || a.trackARowId===b.trackARowId) &&
+      (!a.trackBRowId || !b.trackBRowId || a.trackBRowId===b.trackBRowId) &&
+      a.isBeatmatched===b.isBeatmatched && a.durationBars===b.durationBars &&
+      Math.abs(a.startAMs-b.startAMs)<=2 && Math.abs(a.startBMs-b.startBMs)<=2 &&
+      Math.abs(a.durationMs-b.durationMs)<=2 && Math.abs((a.speedB||1)-(b.speedB||1))<0.0001;
+  }
+
+  function intersects(left,right) {
+    return !!left && !!right && left.startBMs + left.durationMs*(left.speedB || 1) >= right.startAMs;
+  }
+
+  function collision(rows) {
+    const byIndex=new Map(rows.map(r=>[r.index,r]));
+    return rows.find(r=>intersects(r.transition?.overlap,byIndex.get(r.index+1)?.transition?.overlap));
+  }
+
+  async function save(api,uri,rows,read,progress) {
+    if (collision(rows)) throw Error("Adjacent transitions overlap. Shorten them before saving.");
+    let verified=0;
+    for (const row of rows) {
+      const {a,b,index,transition}=row;
+      try {
+        const live=await read();
+        const matches=(track,i,items=live)=>items[i]?.uid===track.uid && items[i]?.uri===track.uri;
+        if (!matches(a,index) || !matches(b,index+1) || !fits(transition.overlap,a,b) ||
+            transition.overlap.trackARowId!==a.uid || transition.overlap.trackBRowId!==b.uid)
+          throw Error("Track pair changed");
+        const custom=async()=>{
+          api.invalidateTransitionCache(uri);
+          return api.getCustomTransitionForTrackPair(uri,a.uri,b.uri,context(a,b));
+        };
+        if (await custom()) throw Error("A custom transition appeared");
+        async function neighbor(i) {
+          const x=live[i], y=live[i+1];
+          if (x?.type!=="track" || y?.type!=="track") return null;
+          const t=await api.getComposedTransitionForTrackPair(uri,x.uri,y.uri,context(x,y));
+          if (!t?.overlap) throw Error("Could not check adjacent transition");
+          return t.overlap;
+        }
+        if (intersects(await neighbor(index-1),transition.overlap) ||
+            intersects(transition.overlap,await neighbor(index+1)))
+          throw Error("Edit overlaps an adjacent transition");
+        await api.setTransitionForTrack(uri,a.uid,transition,{previousTransition:{type:"auto",transition:row.current}});
+        let saved;
+        for (const delay of [0,250,600,1200,2000]) {
+          if (delay) await wait(delay);
+          saved=await custom();
+          if (saved) break;
+        }
+        if (!sameRecipe(saved,transition)) throw Error("Spotify did not confirm the transition");
+        const after=await read();
+        if (!matches(a,index,after) || !matches(b,index+1,after)) throw Error("Order changed while saving");
+        verified++;
+        progress?.(verified,rows.length);
+      } catch (e) {
+        throw Error(`Stopped at #${index+1} after ${verified} verified. ${e.message}. Check Spotify Mix before retrying.`);
+      }
+    }
+    return verified;
+  }
+  return {intervals,clashMs,plan,recipe,save,context,collision};
+})();
 // Keep extension styles local to the confirmation and transient progress strip.
 const DJMixUI = (() => {
   const style = document.createElement("style");
@@ -5190,7 +5431,59 @@ dialog.djm-confirm{margin:auto;padding:22px;width:min(496px,calc(100vw - 28px));
 .djm-confirm .djm-review{max-height:175px;overflow:auto;overscroll-behavior:contain}
 .djm-confirm .djm-review div{padding:7px 0;border-top:1px solid #ffffff20;overflow-wrap:anywhere}
 .djm-confirm .djm-review small{display:block;color:#c5c5c5;margin-top:3px}
-.djm-confirm button:disabled{opacity:.5;cursor:wait}
+.djm-confirm input[type=number]{width:110px;color:white;background:#131313;padding:6px;border:1px solid #666;border-radius:6px}
+.djm-confirm input[type=checkbox]{accent-color:#1ed760}
+dialog.djm-confirm.djm-tune{width:min(568px,calc(100vw - 28px))}
+.djm-confirm .djm-listen,.djm-confirm .djm-nav,.djm-confirm .djm-tabs{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.djm-confirm .djm-tabs{margin:10px 0 6px}
+.djm-confirm .djm-tabs button{background:#262626;color:#d0d0d0;padding:6px 12px;min-height:32px;font-size:12px}
+.djm-confirm .djm-tabs button.djm-tab-on{background:#214434;color:#7ff5ab}
+.djm-confirm .djm-pills{display:flex;flex-wrap:wrap;gap:5px;max-height:74px;overflow:auto;padding:4px 2px;margin:4px 0 8px;overscroll-behavior:contain}
+.djm-confirm .djm-pill{display:inline-flex;align-items:center;gap:5px;background:#222;color:#d4d4d4;border:1px solid #ffffff16;border-radius:999px;padding:4px 10px;min-height:28px;font-size:12px;font-variant-numeric:tabular-nums}
+.djm-confirm .djm-pill:hover:not(:disabled){background:#303030}
+.djm-confirm .djm-pill.is-cur{border-color:#48e782;background:#1f382b;color:#fff;box-shadow:0 0 0 1px #48e78266}
+.djm-confirm .djm-pill .djm-dot{width:7px;height:7px;border-radius:50%;background:#666;flex:none}
+.djm-confirm .djm-pill.is-prop .djm-dot{background:#48e782}
+.djm-confirm .djm-pill.is-edit .djm-dot{background:#f5c56b}
+.djm-confirm .djm-pill.is-saved .djm-dot{background:#1ed760}
+.djm-confirm .djm-nav{justify-content:space-between;background:#191919;border:1px solid #ffffff12;border-radius:10px;padding:6px 8px;margin:6px 0}
+.djm-confirm .djm-nav button{background:#2c2c2c;color:white;padding:6px 12px;min-height:34px;font-size:13px}
+.djm-confirm .djm-nav button:hover:not(:disabled){background:#3d3d3d}
+.djm-confirm .djm-nav-mid{display:flex;align-items:center;gap:6px;font-size:12px;color:#cfcfcf;font-variant-numeric:tabular-nums}
+.djm-confirm .djm-badge{background:#2b2b2b;color:#d8d8d8;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700}
+.djm-confirm .djm-badge.is-prop{background:#214434;color:#7ff5ab}
+.djm-confirm .djm-badge.is-edit{background:#3b3119;color:#f5c56b}
+.djm-confirm .djm-badge.is-saved{background:#183a27;color:#48e782}
+.djm-confirm .djm-ab{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0}
+.djm-confirm .djm-ab-col{background:#171717;border:1px solid #ffffff16;border-radius:10px;padding:10px 12px;font-size:12px;line-height:1.45;cursor:pointer;transition:border-color .15s,background .15s}
+.djm-confirm .djm-ab-col:hover{background:#1f1f1f}
+.djm-confirm .djm-ab-col.is-edit-card{border-color:#48e78244;background:#16241d}
+.djm-confirm .djm-ab-col.is-custom-card{border-color:#f5c56b55;background:#242016}
+.djm-confirm .djm-ab-col.is-playing-auto{border-color:#7cb7ff;box-shadow:0 0 0 1px #7cb7ff88;background:#16202e}
+.djm-confirm .djm-ab-col.is-playing-edit{border-color:#1ed760;box-shadow:0 0 0 1px #1ed76099;background:#173123}
+.djm-confirm .djm-ab-top{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px;font-weight:700;font-size:11px;letter-spacing:.3px;text-transform:uppercase;color:#bdbdbd}
+.djm-confirm .djm-ab-col.is-edit-card .djm-ab-top{color:#7ff5ab}
+.djm-confirm .djm-ab-col.is-custom-card .djm-ab-top{color:#f5c56b}
+.djm-confirm .djm-live{display:inline-flex;align-items:center;gap:4px;padding:1px 7px;border-radius:999px;font-size:10px;font-weight:800;background:#1ed760;color:#051309}
+.djm-confirm .djm-live.is-auto{background:#7cb7ff;color:#061324}
+.djm-confirm .djm-ab-main{font-size:13px;font-weight:700;color:#fff;font-variant-numeric:tabular-nums}
+.djm-confirm .djm-ab-sub{font-size:11px;color:#b8b8b8;font-variant-numeric:tabular-nums;margin-top:2px}
+.djm-confirm .djm-grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:8px 0}
+.djm-confirm .djm-grid3 label{flex-direction:column;align-items:stretch;gap:4px;margin:0;font-size:12px;font-weight:600;color:#c9c9c9}
+.djm-confirm .djm-grid3 input[type=number]{width:100%;box-sizing:border-box}
+.djm-confirm .djm-listen{margin-top:8px}
+.djm-confirm .djm-listen button{background:#333;color:white;padding:8px 14px;min-height:38px;font-size:13px}
+.djm-confirm .djm-listen button:hover:not(:disabled){background:#444}
+.djm-confirm .djm-listen button.djm-btn-accent{background:#214434;color:#7ff5ab}
+.djm-confirm .djm-listen button.djm-btn-accent:hover:not(:disabled){background:#295742}
+.djm-confirm .djm-listen button.is-playing-edit{background:#1ed760;color:#051309;box-shadow:0 0 0 2px #1ed76055}
+.djm-confirm .djm-listen button.is-playing-auto{background:#7cb7ff;color:#061324;box-shadow:0 0 0 2px #7cb7ff55}
+.djm-confirm .djm-listen button.djm-btn-save1{background:#1ed760;color:#051309;margin-left:auto}
+.djm-confirm .djm-listen button.djm-btn-save1:hover:not(:disabled){background:#3be477}
+.djm-confirm .djm-warn-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:8px 0}
+.djm-confirm .djm-warn-row p{margin:0;flex:1;font-size:13px}
+.djm-confirm .djm-warn-row button{background:#3b3119;color:#f5c56b;padding:5px 10px;min-height:30px;font-size:12px}
+.djm-confirm button:disabled{opacity:.45;cursor:not-allowed}
 .djm-confirm ol{padding:4px 14px;margin:12px 0 0;background:#191919;border-radius:10px;list-style:none}
 .djm-confirm li{display:flex;align-items:center;gap:12px;padding:10px 0;font-size:14px;line-height:1.4}
 .djm-confirm li+li{border-top:1px solid #ffffff12}
@@ -5201,9 +5494,9 @@ dialog.djm-confirm{margin:auto;padding:22px;width:min(496px,calc(100vw - 28px));
 .djm-confirm p{font-size:14px;line-height:1.5;margin:14px 0 16px;color:#ccc}
 .djm-confirm footer{position:sticky;bottom:0;background:#1d1d1d;box-shadow:0 12px 0 12px #1d1d1d;display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:8px}
 .djm-confirm button{cursor:pointer;font-family:inherit;font-size:14px;font-weight:700;border:0;background:transparent;color:white;border-radius:30px;padding:12px 20px;min-height:44px}
-.djm-confirm button:last-child{color:#051309;background:#1ed760}
-.djm-confirm button:hover{background:#383838}
-.djm-confirm button:last-child:hover{background:#3be477}
+.djm-confirm footer button:last-child{color:#051309;background:#1ed760}
+.djm-confirm button:hover:not(:disabled){background:#383838}
+.djm-confirm footer button:last-child:hover:not(:disabled){background:#3be477}
 .djm-confirm button:focus-visible{outline:2px solid white;outline-offset:3px}
 .djm-stack{position:fixed;z-index:99999;bottom:110px;left:50%;transform:translateX(-50%);width:min(340px,90vw);pointer-events:none}
 .djm-progress{gap:16px;margin-top:8px;border-radius:12px;padding:15px 20px;font-size:14px}
@@ -5558,7 +5851,352 @@ dialog.djm-confirm{margin:auto;padding:22px;width:min(496px,calc(100vw - 28px));
     });
   }
 
-  return { confirm, crawlerModal, progress, clear };
+  function scanStatus() {
+    const box=element("dialog","","djm-confirm");
+    const status=element("p"), cancel=element("button","Cancel scan");
+    let cancelled=false;
+    cancel.onclick=()=>box.close();
+    box.onclose=()=>{cancelled=true;};
+    box.append(element("h2","Checking transitions"),status,cancel);
+    document.body.append(box);
+    box.showModal();
+    return {
+      update:(i,n,count)=>{status.textContent=`Pair ${i} / ${n} · ${count} editable · No changes yet`;},
+      cancelled:()=>cancelled || box.open===false,
+      close:()=>{box.close();box.remove();},
+    };
+  }
+
+  function tune(rows,stats,api,uri,onSave) {
+    const T=DJMixTransitions;
+    const box=element("dialog","","djm-confirm djm-tune");
+    const pair=element("select"), style=element("select"), fields=element("div","","djm-grid3");
+    const label=(text,control)=>{const el=element("label",text);el.append(control);return el;};
+    const marked=element("input"), selectAll=element("input"), autoPlay=element("input");
+    marked.type=selectAll.type=autoPlay.type="checkbox";
+    const tabProp=element("button","Proposed & edited"), tabAll=element("button","All pairs");
+    const tabs=element("div","","djm-tabs");
+    tabs.append(tabProp,tabAll);
+    const pills=element("div","","djm-pills");
+    const prevBtn=element("button","← Prev"), nextBtn=element("button","Next →");
+    const counter=element("span",""), badge=element("span","","djm-badge");
+    const navMid=element("div","","djm-nav-mid");
+    navMid.append(counter,badge);
+    const nav=element("div","","djm-nav");
+    nav.append(prevBtn,navMid,nextBtn);
+
+    const abWrap=element("div","","djm-ab");
+    const abAuto=element("div","","djm-ab-col"), abEdit=element("div","","djm-ab-col");
+    abWrap.append(abAuto,abEdit);
+
+    const notice=element("p"), jumpWarn=element("button","Jump to conflict");
+    jumpWarn.style.display="none";
+    const warnRow=element("div","","djm-warn-row");
+    warnRow.append(notice,jumpWarn);
+    const title=element("strong"), status=element("small","","djm-status");
+    const preview=element("button","▶ Hear Edit","djm-btn-accent"), original=element("button","▶ Hear Auto"), stop=element("button","■ Stop");
+    const reset=element("button","Reset"), saveOne=element("button","Save this edit","djm-btn-save1");
+    const footer=element("footer"),cancel=element("button","Close"),save=element("button","Save");
+    const input=()=>{const el=element("input");el.type="number";el.step="0.001";return el;};
+    const startA=input(),startB=input(),duration=input();
+    fields.append(label("Exit (s)",startA), label("Enter (s)",startB),label("Overlap (s)",duration));
+    const actions=element("div","","djm-listen");
+    actions.append(preview,original,stop,reset,saveOne);
+    footer.append(cancel,save);
+    const selectAllLabel=label("Select all proposed",selectAll);
+    box.append(element("div","DJ MIX  /  TRANSITIONS","djm-brand"),element("h2","Tune transitions by ear"),
+      element("small",`${rows.length} Auto · ${stats.custom} custom kept · ${stats.unavailable} unavailable · ${stats.missing} without synced timing`,"djm-status"),
+      tabs,pills,nav,title,abWrap,actions,status,warnRow,
+      label("Track pair",pair),label("Spotify style",style),fields,
+      label("Auto-play edit when stepping",autoPlay),
+      label("Include in Save All",marked),selectAllLabel,
+      element("small","Click Auto/Edit card to A/B listen · ←/→ step · Space edit · A auto · Saves change playlist for everyone.","djm-status"),footer);
+
+    let filterMode=rows.some(r=>r.suggested || r.selected)?"proposed":"all";
+    let visibleIdx=[];
+    let curRowIdx=Math.max(0,rows.findIndex(r=>r.suggested || r.selected));
+    let row=rows[curRowIdx], bases=[], active=false, playingMode=null, pending=false, saving=false, closed=false;
+    const isEdited=r=>!!r.suggested || r.transition!==r.base;
+    const isCustomTweak=r=>r.transition!==r.base && (!r.suggested || r.transition!==r.suggested);
+    const editableRows=()=>rows.filter(r=>!r.saved && r.transition && isEdited(r));
+    const fmtTime=ms=>{if(!Number.isFinite(ms)) return "--"; const s=Math.max(0,ms)/1000; const m=Math.floor(s/60); return `${m}:${(s%60).toFixed(1).padStart(4,"0")}`;};
+    const styleNameOf=t=>stats.styles.find(s=>s.id===t?.preset?.id)?.name ?? (t?.preset?.id!=null?`Preset ${t.preset.id}`:"Auto");
+    const describeSide=(t,linesA,linesB)=>{
+      if(!t?.overlap) return {main:"Invalid timing",sub:"Exceeds track or Spotify limits"};
+      const o=t.overlap;
+      const bars=o.isBeatmatched && o.durationBars>0 ? `${o.durationBars}b · ` : "Free · ";
+      const clash=T.clashMs(o,linesA,linesB);
+      const clashTxt=clash==null?"no lyrics":`${(clash/1000).toFixed(1)}s clash`;
+      return {
+        main:`${styleNameOf(t)} · ${bars}${(o.durationMs/1000).toFixed(1)}s`,
+        sub:`${fmtTime(o.startAMs)} → ${fmtTime(o.startBMs)} · ${clashTxt}`
+      };
+    };
+
+    function rebuildVisible() {
+      const propList=rows.map((r,i)=>i).filter(i=>isEdited(rows[i]) || rows[i].selected || rows[i].saved);
+      tabProp.textContent=`Proposed & edited (${propList.length})`;
+      tabAll.textContent=`All pairs (${rows.length})`;
+      tabProp.className=filterMode==="proposed"?"djm-tab-on":"";
+      tabAll.className=filterMode==="all"?"djm-tab-on":"";
+      visibleIdx=(filterMode==="proposed" && propList.length)?propList:rows.map((_,i)=>i);
+      if (!visibleIdx.includes(curRowIdx)) curRowIdx=visibleIdx[0] ?? 0;
+      pair.replaceChildren();
+      pills.replaceChildren();
+      const showPills=visibleIdx.length<=60;
+      pills.style.display=showPills?"":"none";
+      for (const idx of visibleIdx) {
+        const r=rows[idx];
+        const tag=r.saved?"✔ ":r.selected?"✓ ":r.suggested?"★ ":"";
+        const opt=element("option",`${tag}#${r.index+1} · ${r.a.name} → ${r.b.name}`);
+        opt.value=String(idx);
+        pair.append(opt);
+        if (showPills) {
+          const p=element("button","","djm-pill");
+          p.type="button";
+          p.dataset.idx=String(idx);
+          p.title=`#${r.index+1} · ${r.a.name} → ${r.b.name}`;
+          p.append(element("span","","djm-dot"),element("span",`#${r.index+1}${r.saved?" ✓":""}`));
+          p.onclick=()=>jumpTo(idx, autoPlay.checked);
+          pills.append(p);
+        }
+      }
+      pair.value=String(curRowIdx);
+    }
+
+    function refresh() {
+      const busy=pending || saving;
+      const selected=rows.filter(r=>r.selected && !r.saved);
+      const validSelected=selected.filter(r=>!!r.transition);
+      const collision=T.collision(validSelected);
+      const editable=editableRows();
+      const pos=visibleIdx.indexOf(curRowIdx);
+      counter.textContent=visibleIdx.length?`${pos+1} / ${visibleIdx.length}`:"0 / 0";
+      prevBtn.disabled=busy || pos<=0;
+      nextBtn.disabled=busy || pos<0 || pos>=visibleIdx.length-1;
+
+      const editedNow=isEdited(row);
+      const customNow=isCustomTweak(row);
+      if (row.saved) { badge.textContent="Saved ✓"; badge.className="djm-badge is-saved"; }
+      else if (customNow) { badge.textContent="Custom edit"; badge.className="djm-badge is-edit"; }
+      else if (row.suggested) { badge.textContent="Proposed edit"; badge.className="djm-badge is-prop"; }
+      else { badge.textContent="Auto (unchanged)"; badge.className="djm-badge"; }
+
+      // Update Auto vs Edit visual A/B comparison cards
+      const autoInfo=describeSide(row.current,row.linesA,row.linesB);
+      const editInfo=describeSide(row.transition,row.linesA,row.linesB);
+      abAuto.className="djm-ab-col"+(playingMode==="auto"?" is-playing-auto":"");
+      abAuto.replaceChildren();
+      const aTop=element("div","","djm-ab-top");
+      aTop.append(element("span","Original · Auto"));
+      if (playingMode==="auto") aTop.append(element("span","● PLAYING","djm-live is-auto"));
+      abAuto.append(aTop,element("div",autoInfo.main,"djm-ab-main"),element("div",autoInfo.sub,"djm-ab-sub"));
+
+      const editKind=row.saved?"Saved Edit":customNow?"Custom Edit":row.suggested?"Proposed Edit":"Same as Auto";
+      abEdit.className="djm-ab-col"+(customNow?" is-custom-card":editedNow?" is-edit-card":"")+(playingMode==="edit"?" is-playing-edit":"");
+      abEdit.replaceChildren();
+      const eTop=element("div","","djm-ab-top");
+      eTop.append(element("span",editKind));
+      if (playingMode==="edit") eTop.append(element("span","● PLAYING","djm-live"));
+      abEdit.append(eTop,element("div",editInfo.main,"djm-ab-main"),element("div",editInfo.sub,"djm-ab-sub"));
+
+      preview.textContent=playingMode==="edit"?"■ Playing Edit":"▶ Hear Edit";
+      preview.className=playingMode==="edit"?"is-playing-edit":"djm-btn-accent";
+      original.textContent=playingMode==="auto"?"■ Playing Auto":"▶ Hear Auto";
+      original.className=playingMode==="auto"?"is-playing-auto":"";
+      stop.disabled=!active || saving;
+
+      save.textContent=selected.length===1?"Save 1 edit":`Save all (${selected.length})`;
+      save.disabled=!selected.length || selected.length!==validSelected.length || busy || !!collision;
+      saveOne.textContent=row.saved?"Saved ✓":"Save this edit";
+      saveOne.disabled=!onSave || !!row.saved || !row.transition || busy;
+      marked.checked=!!row.selected && !row.saved;
+      marked.disabled=!row.transition || !!row.saved || busy;
+      preview.disabled=!row.transition || busy;
+      original.disabled=busy;
+      reset.disabled=!!row.saved || busy;
+      startA.disabled=startB.disabled=duration.disabled=style.disabled=!!row.saved || saving;
+
+      selectAllLabel.firstChild.textContent=`Select all proposed (${editable.length})`;
+      selectAll.disabled=!editable.length || busy;
+      selectAll.checked=editable.length>0 && editable.every(r=>r.selected);
+
+      for (const opt of pair.options) {
+        const r=rows[+opt.value];
+        const tag=r.saved?"✔ ":r.selected?"✓ ":r.suggested?"★ ":"";
+        opt.textContent=`${tag}#${r.index+1} · ${r.a.name} → ${r.b.name}`;
+      }
+      for (const p of pills.children) {
+        const idx=+p.dataset.idx, r=rows[idx];
+        p.className="djm-pill"+(idx===curRowIdx?" is-cur":"")+(r.saved?" is-saved":isCustomTweak(r)?" is-edit":r.suggested?" is-prop":"");
+        if (p.lastChild) p.lastChild.textContent=`#${r.index+1}${r.saved?" ✓":idx===curRowIdx && playingMode?(playingMode==="edit"?" ♪E":" ♪A"):""}`;
+      }
+      const conflict=o=>T.clashMs(o,row.linesA,row.linesB);
+      const before=conflict(row.current.overlap);
+      if (collision) {
+        notice.textContent=`Edits #${collision.index+1} and #${collision.index+2} overlap. Shorten one or uncheck one.`;
+        jumpWarn.style.display="";
+        jumpWarn.onclick=()=>{
+          const targetIdx=rows.indexOf(collision);
+          if (targetIdx>=0) jumpTo(targetIdx);
+        };
+      } else {
+        jumpWarn.style.display="none";
+        notice.textContent=!row.transition ? "Timing exceeds track or Spotify limits." :
+          row.saved ? "Saved to Spotify Mix. Revert in Spotify Mix with Auto if needed." :
+          before==null ? "No synchronized lyrics for this pair. Compare Auto vs Edit by ear." :
+          `Vocal overlap · ${(before/1000).toFixed(1)}s (Auto) → ${(conflict(row.transition.overlap)/1000).toFixed(1)}s (Edit)`;
+      }
+    }
+
+    function render(autoListen=false) {
+      rebuildVisible();
+      row=rows[curRowIdx];
+      title.textContent=`#${row.index+1} · ${row.a.name} → ${row.b.name}`;
+      bases=[row.base,...row.choices.filter(c=>T.recipe(c,row.a,row.b,c.overlap))];
+      for (const {id,name} of stats.styles) {
+        if (!bases.some(c=>c.preset.id===id))
+          bases.push({...row.base,preset:{id,type:row.base.preset.type},styleName:name});
+      }
+      style.replaceChildren();
+      bases.forEach((base,i)=>{
+        const name=stats.styles.find(s=>s.id===base.preset.id)?.name ?? base.preset.id;
+        const option=element("option",base.styleName || `${i===0?"Auto":base.overlap.isBeatmatched?"Beatmatched":"Alternative"} · ${name}`);
+        option.value=String(i);style.append(option);
+      });
+      const t=row.transition || row.base;
+      let sIdx=bases.findIndex(c=>c.preset?.id===t.preset?.id && c.overlap.isBeatmatched===t.overlap.isBeatmatched);
+      if (sIdx<0) sIdx=bases.findIndex(c=>c.preset?.id===t.preset?.id);
+      style.value=String(Math.max(0,sIdx));
+      startA.value=t.overlap.startAMs/1000;
+      startB.value=t.overlap.startBMs/1000;
+      duration.value=t.overlap.durationMs/1000;
+      status.textContent="";
+      refresh();
+      if (autoListen && row.transition && !saving) listen(row.transition,"edit");
+    }
+
+    function edit(fromStyle=false){
+      const base=bases[+style.value];
+      if (fromStyle && !base.styleName) {
+        startA.value=base.overlap.startAMs/1000;
+        startB.value=base.overlap.startBMs/1000;
+        duration.value=base.overlap.durationMs/1000;
+      }
+      const o={...base.overlap,startAMs:Math.round(startA.valueAsNumber*1000),startBMs:Math.round(startB.valueAsNumber*1000),
+        durationMs:Math.round(duration.valueAsNumber*1000)};
+      if(o.isBeatmatched) {
+        const bars=o.durationMs*base.overlap.durationBars/base.overlap.durationMs;
+        if(Math.abs(bars-Math.round(bars))<0.001) o.durationBars=Math.round(bars);
+        else { o.isBeatmatched=false; o.speedB=1; o.durationBars=0; }
+      }
+      row.transition=stats.max>0 && o.durationMs>stats.max ? null : T.recipe(base,row.a,row.b,o);
+      if (!row.saved) row.selected=!!row.transition;
+      status.textContent=o.isBeatmatched?"Check beat alignment by ear.":"Free timing · beatmatching off";
+      refresh();
+    }
+    startA.oninput=startB.oninput=duration.oninput=()=>edit(false);
+    style.onchange=()=>edit(true);
+    reset.onclick=()=>{
+      if (row.saved) return;
+      row.transition=row.suggested || row.base;
+      row.selected=!!row.suggested;
+      render(false);
+    };
+    marked.onchange=()=>{row.selected=marked.checked;refresh();};
+    selectAll.onchange=()=>{
+      for (const r of editableRows()) r.selected=selectAll.checked;
+      refresh();
+    };
+
+    async function halt() {
+      playingMode=null;
+      if(active) {active=false;try { await api.stopTransitionPreview(); } catch {}}
+      if(!closed) refresh();
+    }
+    async function listen(t, mode="edit"){
+      if (!t || saving) return;
+      if (active && playingMode===mode) { await halt(); return; }
+      pending=true;refresh();
+      const {a,b}=row;
+      try {
+        if (active) { active=false; try { await api.stopTransitionPreview(); } catch {} }
+        if(closed) return;
+        active=true;
+        playingMode=mode;
+        status.textContent=mode==="edit"?`Listening to EDIT for #${row.index+1}…`:`Listening to AUTO for #${row.index+1}…`;
+        await api.playTransitionPreview(t,uri,a.uri,b.uri);
+        if(closed) await halt();
+      } catch {active=false;playingMode=null;status.textContent="Preview unavailable. Check local playback in Spotify.";}
+      finally {pending=false;if(!closed) refresh();}
+    }
+    function jumpTo(targetRowIdx, autoListen=false) {
+      halt();
+      curRowIdx=targetRowIdx;
+      if (!visibleIdx.includes(curRowIdx)) filterMode="all";
+      render(autoListen);
+    }
+    function step(delta) {
+      const pos=visibleIdx.indexOf(curRowIdx);
+      const nextPos=pos+delta;
+      if (nextPos<0 || nextPos>=visibleIdx.length) return;
+      jumpTo(visibleIdx[nextPos], autoPlay.checked);
+    }
+    prevBtn.onclick=()=>step(-1);
+    nextBtn.onclick=()=>step(1);
+    tabProp.onclick=()=>{if(filterMode!=="proposed"){halt();filterMode="proposed";render(false);}};
+    tabAll.onclick=()=>{if(filterMode!=="all"){halt();filterMode="all";render(false);}};
+    original.onclick=()=>listen(row.current,"auto");
+    preview.onclick=()=>listen(row.transition,"edit");
+    abAuto.onclick=()=>listen(row.current,"auto");
+    abEdit.onclick=()=>listen(row.transition,"edit");
+    stop.onclick=()=>halt();
+    pair.onchange=()=>{halt();curRowIdx=+pair.value;render(autoPlay.checked);};
+    saveOne.onclick=async()=>{
+      if (saveOne.disabled || !onSave) return;
+      saving=true;
+      status.textContent=`Saving #${row.index+1} to Spotify Mix…`;
+      refresh();
+      try {
+        await halt();
+        await onSave([row]);
+        row.saved=true;
+        row.selected=false;
+        status.textContent=`Saved #${row.index+1} to Spotify Mix.`;
+      } catch (e) {
+        status.textContent=e?.message || "Could not save this transition.";
+      } finally {
+        saving=false;
+        refresh();
+      }
+    };
+    const onKeyDown=(e)=>{
+      if (closed || saving) return;
+      const tag=document.activeElement?.tagName;
+      if (tag==="INPUT" || tag==="SELECT" || tag==="TEXTAREA") return;
+      if (e.key==="ArrowLeft") { e.preventDefault(); step(-1); }
+      else if (e.key==="ArrowRight") { e.preventDefault(); step(1); }
+      else if (e.key===" ") { e.preventDefault(); listen(row.transition,"edit"); }
+      else if (e.key==="a" || e.key==="A") { e.preventDefault(); listen(row.current,"auto"); }
+    };
+    box.addEventListener("keydown",onKeyDown);
+    cancel.onclick=()=>box.close();
+    save.onclick=()=>{if(!save.disabled) box.close("save");};
+    render(false);
+    document.body.append(box);
+    return new Promise(resolve=>{
+      box.onclose=async()=>{
+        closed=true;
+        box.removeEventListener("keydown",onKeyDown);
+        await halt();
+        box.remove();
+        resolve(box.returnValue==="save"?rows.filter(r=>r.selected && !r.saved && r.transition):[]);
+      };
+      box.showModal();
+    });
+  }
+
+  return { confirm, crawlerModal, progress, clear, tune, scanStatus };
 })();
 
 // Shared by DJ Mix, Undo and the Year column. Keep only the latest undo in memory.
@@ -5612,8 +6250,12 @@ const DJMixPlaylist = (() => {
         new Set(items.map((e) => e.uid)).size !== items.length) {
       throw Error("cannot verify all playlist entries");
     }
+    const isMix = metadata.formatListData?.attributes?.mix === "true";
     return {
       name: metadata.name,
+      isMix,
+      customMix: metadata.isOwnedBySelf === true && isMix &&
+        metadata.formatListData.attributes["mix-type"] !== "only-auto",
       isCollaborative: metadata.isCollaborative === true || metadata.isOwnedBySelf === false,
       items: items.map((item) => ({ ...item })),
     };
@@ -5649,32 +6291,71 @@ const DJMixPlaylist = (() => {
       const low = [], high = [];
       for (const row of current) (run.get(row.uid) & bit ? high : low).push(row);
       if (same(current, low.concat(high))) continue;
-      const front = low.length <= high.length;
-      const rows = front ? low : high;
-      // Prepend chunks last-to-first, or append them first-to-last.
+      let p = 0;
+      while (p < low.length && current[p].uid === low[p].uid) p++;
+      let s = 0;
+      while (s < high.length && current[current.length - 1 - s].uid === high[high.length - 1 - s].uid) s++;
+      const lowMove = low.slice(p);
+      const highMove = high.slice(0, high.length - s);
+      // Never include the "start" or "end" anchor inside the moved batch.
+      const front = s > 0 || lowMove.length <= highMove.length;
+      const rows = front ? lowMove : highMove;
+      const anchor = front ? (p === 0 ? { before: "start" } : { after: current[p - 1] }) : { after: "end" };
+      // Prepend chunks last-to-first (after prefix p), or append them first-to-last.
       for (let i = 0; i < rows.length; i += 500) {
         const end = rows.length - i;
         const batch = front ? rows.slice(Math.max(0, end - 500), end) : rows.slice(i, i + 500);
         const moved = new Set(batch.map((e) => e.uid));
         const rest = current.filter((e) => !moved.has(e.uid));
-        const next = front ? batch.concat(rest) : rest.concat(batch);
+        const next = front
+          ? rest.slice(0, p).concat(batch, rest.slice(p))
+          : rest.concat(batch);
         if (same(current, next)) continue;
-        yield { batch, position: front ? { before: "start" } : { after: "end" }, next };
+        yield { batch, position: anchor, next };
         current = next;
       }
     }
   }
 
+  // Contiguous-block fallback: every move is a single contiguous slice placed
+  // strictly after an already-settled prefix (never discontiguous, never collides with anchor).
+  function* contiguousMoves(start, desired) {
+    let cur = start.slice();
+    let k = 0;
+    while (k < desired.length) {
+      while (k < desired.length && cur[k].uid === desired[k].uid) k++;
+      if (k >= desired.length) break;
+      const pos = cur.findIndex((e, idx) => idx >= k && e.uid === desired[k].uid);
+      if (pos < 0) throw Error("invalid playlist order");
+      let len = 1;
+      while (pos + len < cur.length && k + len < desired.length && cur[pos + len].uid === desired[k + len].uid) len++;
+      const batch = cur.slice(pos, pos + len);
+      const position = k === 0 ? { before: "start" } : { after: cur[k - 1] };
+      const next = cur.slice(0, k).concat(batch, cur.slice(k, pos), cur.slice(pos + len));
+      yield { batch, position, next };
+      cur = next;
+      k += len;
+    }
+  }
+
   // Retain references to verified orders only. A replica may lag several
-  // moves behind. Poll reads, never resend a write on an ambiguous result.
+  // moves behind or momentarily expose a mid-batch order while Spotify
+  // applies a multi-row move. Poll reads, never resend a write on an ambiguous result.
   async function verifyMove(uri, history, next, shared) {
-    for (const delay of [shared ? 200 : 0, 200, 400, 800, 1600, 2400]) {
+    let lastItems = null;
+    for (const delay of [shared ? 200 : 0, 200, 400, 800, 1600, 2400, 3200]) {
       if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
       const { items } = await read(uri);
-      if (same(items, next)) return;
-      if (!history.some(order => same(items, order))) {
+      if (same(items, next)) return items;
+      if (!sameEntrySet(next, items)) {
         throw Error("Another order or different entries appeared. Check Custom order.");
       }
+      lastItems = items;
+    }
+    if (lastItems && !history.some(order => same(lastItems, order))) {
+      const err = Error("Another order or different entries appeared. Check Custom order.");
+      err.settledItems = lastItems;
+      throw err;
     }
     throw Error("Spotify is still showing an earlier order. Wait for sync.");
   }
@@ -5690,31 +6371,65 @@ const DJMixPlaylist = (() => {
     }
 
     const isCollaborative = !!(snapshot.isCollaborative || preRead.isCollaborative);
+    const isMix = !!(snapshot.isMix || preRead.isMix);
     const history = [original];
     let expected = original;
     let pending;
     const key = id(uri);
     interrupted.delete(key);
     let verified = 0;
+
+    async function runStep(batch, position, next, label) {
+      DJMixUI.progress(uri, "Updating playlist", label);
+      if (verified && isCollaborative) await verifyMove(uri, history, expected, true);
+      pending = next;
+      // A transport timeout can occur after Spotify committed the move.
+      // Never replay it. Require the same exact readback as a normal response.
+      let timedOut = false;
+      try {
+        await Spicetify.Platform.PlaylistAPI.move(uri, batch, position);
+      } catch (error) {
+        if (error?.name !== "TimeoutError" && error?.code !== "ETIMEDOUT") throw error;
+        timedOut = true;
+      }
+      await verifyMove(uri, history, next, isCollaborative || timedOut);
+      if (timedOut) await verifyMove(uri, history, next, true);
+      expected = next;
+      verified++;
+      history.push(next);
+    }
+
     try {
-      for (const { batch, position, next } of moves(original, desired)) {
-        DJMixUI.progress(uri, "Updating playlist", `Verifying move ${verified + 1}`);
-        if (verified && isCollaborative) await verifyMove(uri, history, expected, true);
-        pending = next;
-        // A transport timeout can occur after Spotify committed the move.
-        // Never replay it. Require the same exact readback as a normal response.
-        let timedOut = false;
-        try {
-          await Spicetify.Platform.PlaylistAPI.move(uri, batch, position);
-        } catch (error) {
-          if (error?.name !== "TimeoutError" && error?.code !== "ETIMEDOUT") throw error;
-          timedOut = true;
+      if (isMix) {
+        // Spotify Mixed playlists do not reliably preserve discontiguous multi-row
+        // batches (private or collaborative). Sync via single contiguous blocks directly.
+        for (const { batch, position, next } of contiguousMoves(original, desired)) {
+          await runStep(batch, position, next, `Syncing track block ${verified + 1}`);
         }
-        await verifyMove(uri, history, next, isCollaborative || timedOut);
-        if (timedOut) await verifyMove(uri, history, next, true);
-        expected = next;
-        verified++;
-        history.push(next);
+      } else {
+        let fellBack = false;
+        for (const { batch, position, next } of moves(original, desired)) {
+          try {
+            await runStep(batch, position, next, `Verifying move ${verified + 1}`);
+          } catch (stepErr) {
+            // On a private playlist, if Spotify's multi-row move settled to a valid
+            // permutation of the exact same tracks, switch to contiguous-block moves.
+            if (!isCollaborative && stepErr?.settledItems && sameEntrySet(original, stepErr.settledItems)) {
+              console.warn("[DJ Mix] Multi-row move settled to unexpected order; switching to contiguous-block sync.");
+              const live = entries(stepErr.settledItems);
+              expected = live;
+              history.push(live);
+              fellBack = true;
+              break;
+            }
+            throw stepErr;
+          }
+        }
+        if (fellBack) {
+          for (const { batch, position, next } of contiguousMoves(expected, desired)) {
+            await runStep(batch, position, next, `Syncing track block ${verified + 1}`);
+          }
+        }
       }
       if (!same(expected, desired)) throw Error("unexpected final order");
 
@@ -5723,7 +6438,7 @@ const DJMixPlaylist = (() => {
         await verifyMove(uri, history, desired, true);
       }
     } catch (e) {
-      const known = [expected, pending].filter(Boolean);
+      const known = [...history, pending].filter(Boolean);
       interrupted.set(key, { original: prior?.original ?? original, desired, restoring, known });
       if (interrupted.size > 5) interrupted.delete(interrupted.keys().next().value);
       throw Error(`Paused after ${verified} verified move${verified === 1 ? "" : "s"}. ${e.message} Use DJ Mix → Resume if unchanged.`);
@@ -5740,7 +6455,12 @@ const DJMixPlaylist = (() => {
   async function recover(uri, rollback = false) {
     const key = id(uri), saved = interrupted.get(key);
     const snapshot = await read(uri);
-    if (!saved || !saved.known.some(order => same(order, snapshot.items)))
+    if (saved && !sameEntrySet(saved.original, snapshot.items)) interrupted.delete(key);
+    const matchesKnown = !!saved && (
+      saved.known.some(order => same(order, snapshot.items)) ||
+      (!snapshot.isCollaborative && sameEntrySet(saved.original, snapshot.items))
+    );
+    if (!matchesKnown)
       throw Error("Order differs from the last move. Wait for sync or start a new mix after reviewing Custom order.");
     const target = rollback ? saved.original : saved.desired;
     if (!await DJMixUI.confirm(snapshot.name, rollback ? "Restore order before interruption" : "Resume interrupted reorder", target.length)) return;
@@ -6435,6 +7155,111 @@ const DJMixPlaylist = (() => {
     }
   }
 
+  async function tuneTransitions(uri) {
+    const api = Platform.PlaylistMixingAPI;
+    const T = DJMixTransitions;
+    if (!["getComposedTransitionForTrackPair","getCustomTransitionForTrackPair","invalidateTransitionCache",
+          "setTransitionForTrack","playTransitionPreview","stopTransitionPreview"].every(k => typeof api?.[k] === "function"))
+      throw Error("This Spotify client does not expose the Mix editor.");
+    const read = async () => {
+      const snapshot = await playlists.read(uri);
+      if (!snapshot.customMix) throw Error("Enable Mix on a playlist you own with editable transitions.");
+      return snapshot.items;
+    };
+    const items = await read();
+    const stats = {custom:0,missing:0,unavailable:0,styles:[]};
+    const limited=e=>Number(e?.status ?? e?.code)===429;
+    // Match Spotify's native preset enum only when the client supplies these styles.
+    const styles={1:"Fade",2:"EQ swap",3:"Bass swap",4:"Bass swap + filter in",
+      5:"Bass swap + filter out",6:"Bass swap + echo",8:"Filter out",9:"Filter in",10:"Filter in/out",11:"Cut"};
+    const ids=Object.keys(styles).map(Number);
+    try {
+      stats.max=await api.getMaxTransitionLength?.();
+      const result=await api.getStylesForPresetIds?.(ids);
+      if (result?.presetStyles?.length===ids.length)
+        stats.styles=ids.filter((id,i)=>result.presetStyles[i]?.volumeStyle).map(id=>({id,name:styles[id]}));
+    } catch(e) { if(limited(e)) throw e; }
+    const cache = new Map();
+    let lyricCooldown = false;
+    async function vocals(t) {
+      if (cache.has(t.uri)) return cache.get(t.uri);
+      if (lyricCooldown || !Spicetify.CosmosAsync?.get) return null;
+      const image = t.album?.images?.[0]?.url || t.images?.[0]?.url || "";
+      const path = image ? "/image/"+encodeURIComponent(image) : "";
+      let timing = null;
+      try {
+        const data = await Spicetify.CosmosAsync.get("https://spclient.wg.spotify.com/color-lyrics/v2/track/"+
+          t.uri.split(":")[2]+path+"?format=json&vocalRemoval=false");
+        if ([401,403,429].includes(Number(data?.code ?? data?.status))) lyricCooldown = true;
+        timing = T.intervals(data?.lyrics,t.duration?.milliseconds);
+      } catch (e) {
+        if ([401,403,429].includes(Number(e?.status ?? e?.code))) lyricCooldown = true;
+      }
+      cache.set(t.uri,timing);
+      return timing;
+    }
+    const rows=[];
+    const scan = DJMixUI.scanStatus();
+    try {
+      api.invalidateTransitionCache(uri);
+      for (let i=0; i<items.length-1; i++) {
+        if (scan.cancelled()) return;
+        scan.update(i+1,items.length-1,rows.length);
+        const a=items[i], b=items[i+1];
+        if (!supported(a) || !supported(b) || !a.duration?.milliseconds || !b.duration?.milliseconds) {
+          stats.unavailable++;
+          continue;
+        }
+        if (i) await new Promise(resolve=>setTimeout(resolve,220));
+        if (scan.cancelled()) return;
+        const ctx=T.context(a,b);
+        let current;
+        try {
+          if (await api.getCustomTransitionForTrackPair(uri,a.uri,b.uri,ctx)) { stats.custom++; continue; }
+          current=await api.getComposedTransitionForTrackPair(uri,a.uri,b.uri,ctx);
+        } catch(e) {
+          if (limited(e)) throw e;
+          stats.unavailable++;
+          continue;
+        }
+        const o=current?.overlap;
+        // Native Auto can include pre-roll. Only its unedited preview keeps that padding.
+        const base=T.recipe(current,a,b,o?.startBMs<0 ? {...o,startBMs:0} : o);
+        if (!base) { stats.unavailable++; continue; }
+        const A=await vocals(a), B=await vocals(b);
+        if (!A || !B) stats.missing++;
+        const choices=[];
+        if (T.clashMs(current.overlap,A,B)>=350 && api.getAutoTransitionCandidatesForTrackPair) {
+          let pair;
+          try { pair=await api.getAutoTransitionCandidatesForTrackPair(a.uri,b.uri,ctx); }
+          catch(e) { if(limited(e)) throw e; }
+          if (pair?.autoTransition) choices.push(pair.autoTransition);
+          if (pair?.beatmatchedCandidate && pair.beatmatchOverrideAllowed!==false) choices.push(pair.beatmatchedCandidate);
+        }
+        const candidate=T.plan(a,b,current,choices,A,B);
+        const proposed=stats.max>0 && candidate?.transition.overlap.durationMs>stats.max ? null : candidate;
+        if (scan.cancelled()) return;
+        rows.push({a,b,index:i,current,base,transition:base,choices,linesA:A,linesB:B,...proposed,
+          suggested:proposed?.transition,selected:!!proposed});
+      }
+    } finally { scan.close(); }
+    if (!rows.length) throw Error("No editable Auto transitions found. Existing custom transitions were preserved.");
+    let savedTotal = 0;
+    const onSave = async (batch, onProgress) => {
+      const count = await T.save(api, uri, batch, read, onProgress);
+      savedTotal += count;
+      return count;
+    };
+    const selected = await DJMixUI.tune(rows, stats, api, uri, onSave);
+    if (selected?.length) {
+      await onSave(selected, (n, total) => DJMixUI.progress(uri, "Saving transitions", n + " / " + total));
+    }
+    if (savedTotal > 0) {
+      say(`Verified ${savedTotal} custom transition${savedTotal === 1 ? "" : "s"}. Playlist order unchanged.`);
+    }
+    return savedTotal;
+  }
+
   Spicetify.SVGIcons["dj-mix"] =
     '<circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.3"/><circle cx="8" cy="8" r="2" fill="currentColor"/><path d="M8 1.5v3M14.5 8h-3M8 14.5v-3M1.5 8h3" stroke="currentColor" stroke-width="1.3"/>';
   const { Item, SubMenu } = Spicetify.ContextMenu;
@@ -6446,6 +7271,8 @@ const DJMixPlaylist = (() => {
     new Item("Crawl playlist from this", (uris) => openCrawler(uris)),
     new Item("Add to Seed Crawler tray", (uris) => addToTray(uris)),
     new Item("Open Seed Crawler tray", () => openCrawler([]), () => loadTray().length > 0),
+    new Item("Tune transitions", ([uri]) => playlists.run(uri, () => tuneTransitions(uri)),
+      ([uri]) => URI.isPlaylistV1OrV2(uri)),
     ...["Resume if unchanged", "Restore interrupted order"].map((label, i) =>
       new Item(label, ([uri]) => playlists.run(uri, () => playlists.recover(uri, i === 1)),
         ([uri]) => URI.isPlaylistV1OrV2(uri) && playlists.canResume(uri))),

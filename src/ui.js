@@ -30,7 +30,59 @@ dialog.djm-confirm{margin:auto;padding:22px;width:min(496px,calc(100vw - 28px));
 .djm-confirm .djm-review{max-height:175px;overflow:auto;overscroll-behavior:contain}
 .djm-confirm .djm-review div{padding:7px 0;border-top:1px solid #ffffff20;overflow-wrap:anywhere}
 .djm-confirm .djm-review small{display:block;color:#c5c5c5;margin-top:3px}
-.djm-confirm button:disabled{opacity:.5;cursor:wait}
+.djm-confirm input[type=number]{width:110px;color:white;background:#131313;padding:6px;border:1px solid #666;border-radius:6px}
+.djm-confirm input[type=checkbox]{accent-color:#1ed760}
+dialog.djm-confirm.djm-tune{width:min(568px,calc(100vw - 28px))}
+.djm-confirm .djm-listen,.djm-confirm .djm-nav,.djm-confirm .djm-tabs{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
+.djm-confirm .djm-tabs{margin:10px 0 6px}
+.djm-confirm .djm-tabs button{background:#262626;color:#d0d0d0;padding:6px 12px;min-height:32px;font-size:12px}
+.djm-confirm .djm-tabs button.djm-tab-on{background:#214434;color:#7ff5ab}
+.djm-confirm .djm-pills{display:flex;flex-wrap:wrap;gap:5px;max-height:74px;overflow:auto;padding:4px 2px;margin:4px 0 8px;overscroll-behavior:contain}
+.djm-confirm .djm-pill{display:inline-flex;align-items:center;gap:5px;background:#222;color:#d4d4d4;border:1px solid #ffffff16;border-radius:999px;padding:4px 10px;min-height:28px;font-size:12px;font-variant-numeric:tabular-nums}
+.djm-confirm .djm-pill:hover:not(:disabled){background:#303030}
+.djm-confirm .djm-pill.is-cur{border-color:#48e782;background:#1f382b;color:#fff;box-shadow:0 0 0 1px #48e78266}
+.djm-confirm .djm-pill .djm-dot{width:7px;height:7px;border-radius:50%;background:#666;flex:none}
+.djm-confirm .djm-pill.is-prop .djm-dot{background:#48e782}
+.djm-confirm .djm-pill.is-edit .djm-dot{background:#f5c56b}
+.djm-confirm .djm-pill.is-saved .djm-dot{background:#1ed760}
+.djm-confirm .djm-nav{justify-content:space-between;background:#191919;border:1px solid #ffffff12;border-radius:10px;padding:6px 8px;margin:6px 0}
+.djm-confirm .djm-nav button{background:#2c2c2c;color:white;padding:6px 12px;min-height:34px;font-size:13px}
+.djm-confirm .djm-nav button:hover:not(:disabled){background:#3d3d3d}
+.djm-confirm .djm-nav-mid{display:flex;align-items:center;gap:6px;font-size:12px;color:#cfcfcf;font-variant-numeric:tabular-nums}
+.djm-confirm .djm-badge{background:#2b2b2b;color:#d8d8d8;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700}
+.djm-confirm .djm-badge.is-prop{background:#214434;color:#7ff5ab}
+.djm-confirm .djm-badge.is-edit{background:#3b3119;color:#f5c56b}
+.djm-confirm .djm-badge.is-saved{background:#183a27;color:#48e782}
+.djm-confirm .djm-ab{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0}
+.djm-confirm .djm-ab-col{background:#171717;border:1px solid #ffffff16;border-radius:10px;padding:10px 12px;font-size:12px;line-height:1.45;cursor:pointer;transition:border-color .15s,background .15s}
+.djm-confirm .djm-ab-col:hover{background:#1f1f1f}
+.djm-confirm .djm-ab-col.is-edit-card{border-color:#48e78244;background:#16241d}
+.djm-confirm .djm-ab-col.is-custom-card{border-color:#f5c56b55;background:#242016}
+.djm-confirm .djm-ab-col.is-playing-auto{border-color:#7cb7ff;box-shadow:0 0 0 1px #7cb7ff88;background:#16202e}
+.djm-confirm .djm-ab-col.is-playing-edit{border-color:#1ed760;box-shadow:0 0 0 1px #1ed76099;background:#173123}
+.djm-confirm .djm-ab-top{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:4px;font-weight:700;font-size:11px;letter-spacing:.3px;text-transform:uppercase;color:#bdbdbd}
+.djm-confirm .djm-ab-col.is-edit-card .djm-ab-top{color:#7ff5ab}
+.djm-confirm .djm-ab-col.is-custom-card .djm-ab-top{color:#f5c56b}
+.djm-confirm .djm-live{display:inline-flex;align-items:center;gap:4px;padding:1px 7px;border-radius:999px;font-size:10px;font-weight:800;background:#1ed760;color:#051309}
+.djm-confirm .djm-live.is-auto{background:#7cb7ff;color:#061324}
+.djm-confirm .djm-ab-main{font-size:13px;font-weight:700;color:#fff;font-variant-numeric:tabular-nums}
+.djm-confirm .djm-ab-sub{font-size:11px;color:#b8b8b8;font-variant-numeric:tabular-nums;margin-top:2px}
+.djm-confirm .djm-grid3{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:8px 0}
+.djm-confirm .djm-grid3 label{flex-direction:column;align-items:stretch;gap:4px;margin:0;font-size:12px;font-weight:600;color:#c9c9c9}
+.djm-confirm .djm-grid3 input[type=number]{width:100%;box-sizing:border-box}
+.djm-confirm .djm-listen{margin-top:8px}
+.djm-confirm .djm-listen button{background:#333;color:white;padding:8px 14px;min-height:38px;font-size:13px}
+.djm-confirm .djm-listen button:hover:not(:disabled){background:#444}
+.djm-confirm .djm-listen button.djm-btn-accent{background:#214434;color:#7ff5ab}
+.djm-confirm .djm-listen button.djm-btn-accent:hover:not(:disabled){background:#295742}
+.djm-confirm .djm-listen button.is-playing-edit{background:#1ed760;color:#051309;box-shadow:0 0 0 2px #1ed76055}
+.djm-confirm .djm-listen button.is-playing-auto{background:#7cb7ff;color:#061324;box-shadow:0 0 0 2px #7cb7ff55}
+.djm-confirm .djm-listen button.djm-btn-save1{background:#1ed760;color:#051309;margin-left:auto}
+.djm-confirm .djm-listen button.djm-btn-save1:hover:not(:disabled){background:#3be477}
+.djm-confirm .djm-warn-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:8px 0}
+.djm-confirm .djm-warn-row p{margin:0;flex:1;font-size:13px}
+.djm-confirm .djm-warn-row button{background:#3b3119;color:#f5c56b;padding:5px 10px;min-height:30px;font-size:12px}
+.djm-confirm button:disabled{opacity:.45;cursor:not-allowed}
 .djm-confirm ol{padding:4px 14px;margin:12px 0 0;background:#191919;border-radius:10px;list-style:none}
 .djm-confirm li{display:flex;align-items:center;gap:12px;padding:10px 0;font-size:14px;line-height:1.4}
 .djm-confirm li+li{border-top:1px solid #ffffff12}
@@ -41,9 +93,9 @@ dialog.djm-confirm{margin:auto;padding:22px;width:min(496px,calc(100vw - 28px));
 .djm-confirm p{font-size:14px;line-height:1.5;margin:14px 0 16px;color:#ccc}
 .djm-confirm footer{position:sticky;bottom:0;background:#1d1d1d;box-shadow:0 12px 0 12px #1d1d1d;display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:8px}
 .djm-confirm button{cursor:pointer;font-family:inherit;font-size:14px;font-weight:700;border:0;background:transparent;color:white;border-radius:30px;padding:12px 20px;min-height:44px}
-.djm-confirm button:last-child{color:#051309;background:#1ed760}
-.djm-confirm button:hover{background:#383838}
-.djm-confirm button:last-child:hover{background:#3be477}
+.djm-confirm footer button:last-child{color:#051309;background:#1ed760}
+.djm-confirm button:hover:not(:disabled){background:#383838}
+.djm-confirm footer button:last-child:hover:not(:disabled){background:#3be477}
 .djm-confirm button:focus-visible{outline:2px solid white;outline-offset:3px}
 .djm-stack{position:fixed;z-index:99999;bottom:110px;left:50%;transform:translateX(-50%);width:min(340px,90vw);pointer-events:none}
 .djm-progress{gap:16px;margin-top:8px;border-radius:12px;padding:15px 20px;font-size:14px}
@@ -398,5 +450,350 @@ dialog.djm-confirm{margin:auto;padding:22px;width:min(496px,calc(100vw - 28px));
     });
   }
 
-  return { confirm, crawlerModal, progress, clear };
+  function scanStatus() {
+    const box=element("dialog","","djm-confirm");
+    const status=element("p"), cancel=element("button","Cancel scan");
+    let cancelled=false;
+    cancel.onclick=()=>box.close();
+    box.onclose=()=>{cancelled=true;};
+    box.append(element("h2","Checking transitions"),status,cancel);
+    document.body.append(box);
+    box.showModal();
+    return {
+      update:(i,n,count)=>{status.textContent=`Pair ${i} / ${n} · ${count} editable · No changes yet`;},
+      cancelled:()=>cancelled || box.open===false,
+      close:()=>{box.close();box.remove();},
+    };
+  }
+
+  function tune(rows,stats,api,uri,onSave) {
+    const T=DJMixTransitions;
+    const box=element("dialog","","djm-confirm djm-tune");
+    const pair=element("select"), style=element("select"), fields=element("div","","djm-grid3");
+    const label=(text,control)=>{const el=element("label",text);el.append(control);return el;};
+    const marked=element("input"), selectAll=element("input"), autoPlay=element("input");
+    marked.type=selectAll.type=autoPlay.type="checkbox";
+    const tabProp=element("button","Proposed & edited"), tabAll=element("button","All pairs");
+    const tabs=element("div","","djm-tabs");
+    tabs.append(tabProp,tabAll);
+    const pills=element("div","","djm-pills");
+    const prevBtn=element("button","← Prev"), nextBtn=element("button","Next →");
+    const counter=element("span",""), badge=element("span","","djm-badge");
+    const navMid=element("div","","djm-nav-mid");
+    navMid.append(counter,badge);
+    const nav=element("div","","djm-nav");
+    nav.append(prevBtn,navMid,nextBtn);
+
+    const abWrap=element("div","","djm-ab");
+    const abAuto=element("div","","djm-ab-col"), abEdit=element("div","","djm-ab-col");
+    abWrap.append(abAuto,abEdit);
+
+    const notice=element("p"), jumpWarn=element("button","Jump to conflict");
+    jumpWarn.style.display="none";
+    const warnRow=element("div","","djm-warn-row");
+    warnRow.append(notice,jumpWarn);
+    const title=element("strong"), status=element("small","","djm-status");
+    const preview=element("button","▶ Hear Edit","djm-btn-accent"), original=element("button","▶ Hear Auto"), stop=element("button","■ Stop");
+    const reset=element("button","Reset"), saveOne=element("button","Save this edit","djm-btn-save1");
+    const footer=element("footer"),cancel=element("button","Close"),save=element("button","Save");
+    const input=()=>{const el=element("input");el.type="number";el.step="0.001";return el;};
+    const startA=input(),startB=input(),duration=input();
+    fields.append(label("Exit (s)",startA), label("Enter (s)",startB),label("Overlap (s)",duration));
+    const actions=element("div","","djm-listen");
+    actions.append(preview,original,stop,reset,saveOne);
+    footer.append(cancel,save);
+    const selectAllLabel=label("Select all proposed",selectAll);
+    box.append(element("div","DJ MIX  /  TRANSITIONS","djm-brand"),element("h2","Tune transitions by ear"),
+      element("small",`${rows.length} Auto · ${stats.custom} custom kept · ${stats.unavailable} unavailable · ${stats.missing} without synced timing`,"djm-status"),
+      tabs,pills,nav,title,abWrap,actions,status,warnRow,
+      label("Track pair",pair),label("Spotify style",style),fields,
+      label("Auto-play edit when stepping",autoPlay),
+      label("Include in Save All",marked),selectAllLabel,
+      element("small","Click Auto/Edit card to A/B listen · ←/→ step · Space edit · A auto · Saves change playlist for everyone.","djm-status"),footer);
+
+    let filterMode=rows.some(r=>r.suggested || r.selected)?"proposed":"all";
+    let visibleIdx=[];
+    let curRowIdx=Math.max(0,rows.findIndex(r=>r.suggested || r.selected));
+    let row=rows[curRowIdx], bases=[], active=false, playingMode=null, pending=false, saving=false, closed=false;
+    const isEdited=r=>!!r.suggested || r.transition!==r.base;
+    const isCustomTweak=r=>r.transition!==r.base && (!r.suggested || r.transition!==r.suggested);
+    const editableRows=()=>rows.filter(r=>!r.saved && r.transition && isEdited(r));
+    const fmtTime=ms=>{if(!Number.isFinite(ms)) return "--"; const s=Math.max(0,ms)/1000; const m=Math.floor(s/60); return `${m}:${(s%60).toFixed(1).padStart(4,"0")}`;};
+    const styleNameOf=t=>stats.styles.find(s=>s.id===t?.preset?.id)?.name ?? (t?.preset?.id!=null?`Preset ${t.preset.id}`:"Auto");
+    const describeSide=(t,linesA,linesB)=>{
+      if(!t?.overlap) return {main:"Invalid timing",sub:"Exceeds track or Spotify limits"};
+      const o=t.overlap;
+      const bars=o.isBeatmatched && o.durationBars>0 ? `${o.durationBars}b · ` : "Free · ";
+      const clash=T.clashMs(o,linesA,linesB);
+      const clashTxt=clash==null?"no lyrics":`${(clash/1000).toFixed(1)}s clash`;
+      return {
+        main:`${styleNameOf(t)} · ${bars}${(o.durationMs/1000).toFixed(1)}s`,
+        sub:`${fmtTime(o.startAMs)} → ${fmtTime(o.startBMs)} · ${clashTxt}`
+      };
+    };
+
+    function rebuildVisible() {
+      const propList=rows.map((r,i)=>i).filter(i=>isEdited(rows[i]) || rows[i].selected || rows[i].saved);
+      tabProp.textContent=`Proposed & edited (${propList.length})`;
+      tabAll.textContent=`All pairs (${rows.length})`;
+      tabProp.className=filterMode==="proposed"?"djm-tab-on":"";
+      tabAll.className=filterMode==="all"?"djm-tab-on":"";
+      visibleIdx=(filterMode==="proposed" && propList.length)?propList:rows.map((_,i)=>i);
+      if (!visibleIdx.includes(curRowIdx)) curRowIdx=visibleIdx[0] ?? 0;
+      pair.replaceChildren();
+      pills.replaceChildren();
+      const showPills=visibleIdx.length<=60;
+      pills.style.display=showPills?"":"none";
+      for (const idx of visibleIdx) {
+        const r=rows[idx];
+        const tag=r.saved?"✔ ":r.selected?"✓ ":r.suggested?"★ ":"";
+        const opt=element("option",`${tag}#${r.index+1} · ${r.a.name} → ${r.b.name}`);
+        opt.value=String(idx);
+        pair.append(opt);
+        if (showPills) {
+          const p=element("button","","djm-pill");
+          p.type="button";
+          p.dataset.idx=String(idx);
+          p.title=`#${r.index+1} · ${r.a.name} → ${r.b.name}`;
+          p.append(element("span","","djm-dot"),element("span",`#${r.index+1}${r.saved?" ✓":""}`));
+          p.onclick=()=>jumpTo(idx, autoPlay.checked);
+          pills.append(p);
+        }
+      }
+      pair.value=String(curRowIdx);
+    }
+
+    function refresh() {
+      const busy=pending || saving;
+      const selected=rows.filter(r=>r.selected && !r.saved);
+      const validSelected=selected.filter(r=>!!r.transition);
+      const collision=T.collision(validSelected);
+      const editable=editableRows();
+      const pos=visibleIdx.indexOf(curRowIdx);
+      counter.textContent=visibleIdx.length?`${pos+1} / ${visibleIdx.length}`:"0 / 0";
+      prevBtn.disabled=busy || pos<=0;
+      nextBtn.disabled=busy || pos<0 || pos>=visibleIdx.length-1;
+
+      const editedNow=isEdited(row);
+      const customNow=isCustomTweak(row);
+      if (row.saved) { badge.textContent="Saved ✓"; badge.className="djm-badge is-saved"; }
+      else if (customNow) { badge.textContent="Custom edit"; badge.className="djm-badge is-edit"; }
+      else if (row.suggested) { badge.textContent="Proposed edit"; badge.className="djm-badge is-prop"; }
+      else { badge.textContent="Auto (unchanged)"; badge.className="djm-badge"; }
+
+      // Update Auto vs Edit visual A/B comparison cards
+      const autoInfo=describeSide(row.current,row.linesA,row.linesB);
+      const editInfo=describeSide(row.transition,row.linesA,row.linesB);
+      abAuto.className="djm-ab-col"+(playingMode==="auto"?" is-playing-auto":"");
+      abAuto.replaceChildren();
+      const aTop=element("div","","djm-ab-top");
+      aTop.append(element("span","Original · Auto"));
+      if (playingMode==="auto") aTop.append(element("span","● PLAYING","djm-live is-auto"));
+      abAuto.append(aTop,element("div",autoInfo.main,"djm-ab-main"),element("div",autoInfo.sub,"djm-ab-sub"));
+
+      const editKind=row.saved?"Saved Edit":customNow?"Custom Edit":row.suggested?"Proposed Edit":"Same as Auto";
+      abEdit.className="djm-ab-col"+(customNow?" is-custom-card":editedNow?" is-edit-card":"")+(playingMode==="edit"?" is-playing-edit":"");
+      abEdit.replaceChildren();
+      const eTop=element("div","","djm-ab-top");
+      eTop.append(element("span",editKind));
+      if (playingMode==="edit") eTop.append(element("span","● PLAYING","djm-live"));
+      abEdit.append(eTop,element("div",editInfo.main,"djm-ab-main"),element("div",editInfo.sub,"djm-ab-sub"));
+
+      preview.textContent=playingMode==="edit"?"■ Playing Edit":"▶ Hear Edit";
+      preview.className=playingMode==="edit"?"is-playing-edit":"djm-btn-accent";
+      original.textContent=playingMode==="auto"?"■ Playing Auto":"▶ Hear Auto";
+      original.className=playingMode==="auto"?"is-playing-auto":"";
+      stop.disabled=!active || saving;
+
+      save.textContent=selected.length===1?"Save 1 edit":`Save all (${selected.length})`;
+      save.disabled=!selected.length || selected.length!==validSelected.length || busy || !!collision;
+      saveOne.textContent=row.saved?"Saved ✓":"Save this edit";
+      saveOne.disabled=!onSave || !!row.saved || !row.transition || busy;
+      marked.checked=!!row.selected && !row.saved;
+      marked.disabled=!row.transition || !!row.saved || busy;
+      preview.disabled=!row.transition || busy;
+      original.disabled=busy;
+      reset.disabled=!!row.saved || busy;
+      startA.disabled=startB.disabled=duration.disabled=style.disabled=!!row.saved || saving;
+
+      selectAllLabel.firstChild.textContent=`Select all proposed (${editable.length})`;
+      selectAll.disabled=!editable.length || busy;
+      selectAll.checked=editable.length>0 && editable.every(r=>r.selected);
+
+      for (const opt of pair.options) {
+        const r=rows[+opt.value];
+        const tag=r.saved?"✔ ":r.selected?"✓ ":r.suggested?"★ ":"";
+        opt.textContent=`${tag}#${r.index+1} · ${r.a.name} → ${r.b.name}`;
+      }
+      for (const p of pills.children) {
+        const idx=+p.dataset.idx, r=rows[idx];
+        p.className="djm-pill"+(idx===curRowIdx?" is-cur":"")+(r.saved?" is-saved":isCustomTweak(r)?" is-edit":r.suggested?" is-prop":"");
+        if (p.lastChild) p.lastChild.textContent=`#${r.index+1}${r.saved?" ✓":idx===curRowIdx && playingMode?(playingMode==="edit"?" ♪E":" ♪A"):""}`;
+      }
+      const conflict=o=>T.clashMs(o,row.linesA,row.linesB);
+      const before=conflict(row.current.overlap);
+      if (collision) {
+        notice.textContent=`Edits #${collision.index+1} and #${collision.index+2} overlap. Shorten one or uncheck one.`;
+        jumpWarn.style.display="";
+        jumpWarn.onclick=()=>{
+          const targetIdx=rows.indexOf(collision);
+          if (targetIdx>=0) jumpTo(targetIdx);
+        };
+      } else {
+        jumpWarn.style.display="none";
+        notice.textContent=!row.transition ? "Timing exceeds track or Spotify limits." :
+          row.saved ? "Saved to Spotify Mix. Revert in Spotify Mix with Auto if needed." :
+          before==null ? "No synchronized lyrics for this pair. Compare Auto vs Edit by ear." :
+          `Vocal overlap · ${(before/1000).toFixed(1)}s (Auto) → ${(conflict(row.transition.overlap)/1000).toFixed(1)}s (Edit)`;
+      }
+    }
+
+    function render(autoListen=false) {
+      rebuildVisible();
+      row=rows[curRowIdx];
+      title.textContent=`#${row.index+1} · ${row.a.name} → ${row.b.name}`;
+      bases=[row.base,...row.choices.filter(c=>T.recipe(c,row.a,row.b,c.overlap))];
+      for (const {id,name} of stats.styles) {
+        if (!bases.some(c=>c.preset.id===id))
+          bases.push({...row.base,preset:{id,type:row.base.preset.type},styleName:name});
+      }
+      style.replaceChildren();
+      bases.forEach((base,i)=>{
+        const name=stats.styles.find(s=>s.id===base.preset.id)?.name ?? base.preset.id;
+        const option=element("option",base.styleName || `${i===0?"Auto":base.overlap.isBeatmatched?"Beatmatched":"Alternative"} · ${name}`);
+        option.value=String(i);style.append(option);
+      });
+      const t=row.transition || row.base;
+      let sIdx=bases.findIndex(c=>c.preset?.id===t.preset?.id && c.overlap.isBeatmatched===t.overlap.isBeatmatched);
+      if (sIdx<0) sIdx=bases.findIndex(c=>c.preset?.id===t.preset?.id);
+      style.value=String(Math.max(0,sIdx));
+      startA.value=t.overlap.startAMs/1000;
+      startB.value=t.overlap.startBMs/1000;
+      duration.value=t.overlap.durationMs/1000;
+      status.textContent="";
+      refresh();
+      if (autoListen && row.transition && !saving) listen(row.transition,"edit");
+    }
+
+    function edit(fromStyle=false){
+      const base=bases[+style.value];
+      if (fromStyle && !base.styleName) {
+        startA.value=base.overlap.startAMs/1000;
+        startB.value=base.overlap.startBMs/1000;
+        duration.value=base.overlap.durationMs/1000;
+      }
+      const o={...base.overlap,startAMs:Math.round(startA.valueAsNumber*1000),startBMs:Math.round(startB.valueAsNumber*1000),
+        durationMs:Math.round(duration.valueAsNumber*1000)};
+      if(o.isBeatmatched) {
+        const bars=o.durationMs*base.overlap.durationBars/base.overlap.durationMs;
+        if(Math.abs(bars-Math.round(bars))<0.001) o.durationBars=Math.round(bars);
+        else { o.isBeatmatched=false; o.speedB=1; o.durationBars=0; }
+      }
+      row.transition=stats.max>0 && o.durationMs>stats.max ? null : T.recipe(base,row.a,row.b,o);
+      if (!row.saved) row.selected=!!row.transition;
+      status.textContent=o.isBeatmatched?"Check beat alignment by ear.":"Free timing · beatmatching off";
+      refresh();
+    }
+    startA.oninput=startB.oninput=duration.oninput=()=>edit(false);
+    style.onchange=()=>edit(true);
+    reset.onclick=()=>{
+      if (row.saved) return;
+      row.transition=row.suggested || row.base;
+      row.selected=!!row.suggested;
+      render(false);
+    };
+    marked.onchange=()=>{row.selected=marked.checked;refresh();};
+    selectAll.onchange=()=>{
+      for (const r of editableRows()) r.selected=selectAll.checked;
+      refresh();
+    };
+
+    async function halt() {
+      playingMode=null;
+      if(active) {active=false;try { await api.stopTransitionPreview(); } catch {}}
+      if(!closed) refresh();
+    }
+    async function listen(t, mode="edit"){
+      if (!t || saving) return;
+      if (active && playingMode===mode) { await halt(); return; }
+      pending=true;refresh();
+      const {a,b}=row;
+      try {
+        if (active) { active=false; try { await api.stopTransitionPreview(); } catch {} }
+        if(closed) return;
+        active=true;
+        playingMode=mode;
+        status.textContent=mode==="edit"?`Listening to EDIT for #${row.index+1}…`:`Listening to AUTO for #${row.index+1}…`;
+        await api.playTransitionPreview(t,uri,a.uri,b.uri);
+        if(closed) await halt();
+      } catch {active=false;playingMode=null;status.textContent="Preview unavailable. Check local playback in Spotify.";}
+      finally {pending=false;if(!closed) refresh();}
+    }
+    function jumpTo(targetRowIdx, autoListen=false) {
+      halt();
+      curRowIdx=targetRowIdx;
+      if (!visibleIdx.includes(curRowIdx)) filterMode="all";
+      render(autoListen);
+    }
+    function step(delta) {
+      const pos=visibleIdx.indexOf(curRowIdx);
+      const nextPos=pos+delta;
+      if (nextPos<0 || nextPos>=visibleIdx.length) return;
+      jumpTo(visibleIdx[nextPos], autoPlay.checked);
+    }
+    prevBtn.onclick=()=>step(-1);
+    nextBtn.onclick=()=>step(1);
+    tabProp.onclick=()=>{if(filterMode!=="proposed"){halt();filterMode="proposed";render(false);}};
+    tabAll.onclick=()=>{if(filterMode!=="all"){halt();filterMode="all";render(false);}};
+    original.onclick=()=>listen(row.current,"auto");
+    preview.onclick=()=>listen(row.transition,"edit");
+    abAuto.onclick=()=>listen(row.current,"auto");
+    abEdit.onclick=()=>listen(row.transition,"edit");
+    stop.onclick=()=>halt();
+    pair.onchange=()=>{halt();curRowIdx=+pair.value;render(autoPlay.checked);};
+    saveOne.onclick=async()=>{
+      if (saveOne.disabled || !onSave) return;
+      saving=true;
+      status.textContent=`Saving #${row.index+1} to Spotify Mix…`;
+      refresh();
+      try {
+        await halt();
+        await onSave([row]);
+        row.saved=true;
+        row.selected=false;
+        status.textContent=`Saved #${row.index+1} to Spotify Mix.`;
+      } catch (e) {
+        status.textContent=e?.message || "Could not save this transition.";
+      } finally {
+        saving=false;
+        refresh();
+      }
+    };
+    const onKeyDown=(e)=>{
+      if (closed || saving) return;
+      const tag=document.activeElement?.tagName;
+      if (tag==="INPUT" || tag==="SELECT" || tag==="TEXTAREA") return;
+      if (e.key==="ArrowLeft") { e.preventDefault(); step(-1); }
+      else if (e.key==="ArrowRight") { e.preventDefault(); step(1); }
+      else if (e.key===" ") { e.preventDefault(); listen(row.transition,"edit"); }
+      else if (e.key==="a" || e.key==="A") { e.preventDefault(); listen(row.current,"auto"); }
+    };
+    box.addEventListener("keydown",onKeyDown);
+    cancel.onclick=()=>box.close();
+    save.onclick=()=>{if(!save.disabled) box.close("save");};
+    render(false);
+    document.body.append(box);
+    return new Promise(resolve=>{
+      box.onclose=async()=>{
+        closed=true;
+        box.removeEventListener("keydown",onKeyDown);
+        await halt();
+        box.remove();
+        resolve(box.returnValue==="save"?rows.filter(r=>r.selected && !r.saved && r.transition):[]);
+      };
+      box.showModal();
+    });
+  }
+
+  return { confirm, crawlerModal, progress, clear, tune, scanStatus };
 })();
